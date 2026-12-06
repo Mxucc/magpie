@@ -13,6 +13,7 @@ import (
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/groupshare"
 	"github.com/yetone/magpie/internal/middleware"
@@ -359,7 +360,12 @@ func shownRefs(s settings.Settings, rs []modelRef) {
 
 // servedRef is a served model as the Routing page lists it
 func servedRef(e provider.Entry, s settings.Settings) modelRef {
-	return modelRef{Free: e.Free, Zero: !e.Free && e.Provider.PricedFree(s, e.Model), ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon, Context: e.Context, Efforts: e.Efforts, CanFast: provider.CanFast(*e.Provider, e.Model), OwnFast: provider.OwnFast(*e.Provider, e.Model), Images: seesImages(e), ImagesUnknown: imagesUnknown(e), Sub: e.Provider.Account != nil, Released: e.ReleaseDate()}
+	return servedRefWith(e, s, e.Provider.Pricer())
+}
+
+func servedRefWith(e provider.Entry, s settings.Settings, pr provider.Pricer) modelRef {
+	_, _, zero := pr.Prices(s, e.Model)
+	return modelRef{Free: e.Free, Zero: !e.Free && zero, ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon, Context: e.Context, Efforts: e.Efforts, CanFast: provider.CanFast(*e.Provider, e.Model), OwnFast: provider.OwnFast(*e.Provider, e.Model), Images: seesImages(e), ImagesUnknown: imagesUnknown(e), Sub: e.Provider.Account != nil, Released: e.ReleaseDate()}
 }
 
 type poolJSON struct {
@@ -434,6 +440,10 @@ type clockJSON struct {
 // provider with more than one, which a group may be held to some of, and
 // of each one a group in gs names already, so its choice can be undone.
 func groupAccounts(gs []provider.Group) map[string][]keyModelJSON {
+	return groupAccountsIn(gs, provider.All())
+}
+
+func groupAccountsIn(gs []provider.Group, providers []provider.Provider) map[string][]keyModelJSON {
 	named := map[string]bool{}
 	for _, g := range gs {
 		for _, a := range g.Accounts {
@@ -451,7 +461,7 @@ func groupAccounts(gs []provider.Group) map[string][]keyModelJSON {
 		}
 	}
 	out := map[string][]keyModelJSON{}
-	for _, p := range provider.All() {
+	for _, p := range providers {
 		refs := p.AccountIDs()
 		if len(refs) < 2 && !named[strings.ToLower(p.ID)] {
 			continue
@@ -464,24 +474,172 @@ func groupAccounts(gs []provider.Group) map[string][]keyModelJSON {
 	return out
 }
 
+func isASCIIModel(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func groupsState() groupsJSON {
-	_, offset := time.Now().Zone()
+	defer provider.Hold()()
+	defer filememo.Hold()()
+
+	now := time.Now()
+	_, offset := now.Zone()
+	set := settings.Shared()
 	out := groupsJSON{Groups: []groupJSON{}, Models: []modelRef{}, Pools: []poolJSON{}, Deciders: []modelRef{}, Drawers: []modelRef{}, Found: provider.AutoGroupsOn(), OfOne: provider.AutoGroupsOfOneOn(), Templates: provider.Templates(),
 		Clock: clockJSON{Zone: provider.LocalZone(), Offset: offset}}
 	out.JSRoutings = middleware.Routings()
 	out.Names = provider.NamesListed("")
 	out.Links, out.From = groupshare.Shared(), groupshare.Sources()
-	def := settings.Load()
-	out.Defaults = groupDefaultsJSON{Sink: def.GroupSink, FirstToken: def.GroupFirstToken, Patience: def.GroupPatience}
+	out.Defaults = groupDefaultsJSON{Sink: set.GroupSink, FirstToken: set.GroupFirstToken, Patience: set.GroupPatience}
 	for i := range out.Templates {
 		if out.Templates[i].Group.Members == nil {
 			out.Templates[i].Group.Members = []string{} // one that can't be made has none
 		}
 	}
+
+	providers := provider.All()
+	provByID := make(map[string]int, len(providers))
+	provByName := make(map[string]int, len(providers))
+	var provByWas map[string]int
+	anyDecider, anyOnDecider := false, false
+	for i := range providers {
+		p := &providers[i]
+		if _, ok := provByID[p.ID]; !ok {
+			provByID[p.ID] = i
+		}
+		if ln := strings.ToLower(p.Name); ln != "" {
+			if _, ok := provByName[ln]; !ok {
+				provByName[ln] = i
+			}
+		}
+		for _, w := range p.Was {
+			if provByWas == nil {
+				provByWas = make(map[string]int)
+			}
+			if _, ok := provByWas[w]; !ok {
+				provByWas[w] = i
+			}
+		}
+		if p.Decides() {
+			anyDecider = true
+			if p.On() {
+				anyOnDecider = true
+			}
+		}
+	}
+	lookProvider := func(id string) *provider.Provider {
+		q := strings.ToLower(strings.TrimSpace(id))
+		if q == "" {
+			return nil
+		}
+		if i, ok := provByID[q]; ok {
+			return &providers[i]
+		}
+		if i, ok := provByName[q]; ok {
+			return &providers[i]
+		}
+		if provByWas != nil {
+			if i, ok := provByWas[q]; ok {
+				return &providers[i]
+			}
+		}
+		return nil
+	}
+
+	pricers := make(map[string]provider.Pricer, len(providers))
+	pricerOf := func(p provider.Provider) provider.Pricer {
+		if pr, ok := pricers[p.ID]; ok {
+			return pr
+		}
+		pr := p.Pricer()
+		pricers[p.ID] = pr
+		return pr
+	}
+
+	type onCacheEntry struct {
+		kind string
+		who  []string
+	}
+	onMemo := make(map[string]onCacheEntry, len(providers))
+	onCached := func(p provider.Provider) (string, []string) {
+		if c, ok := onMemo[p.ID]; ok {
+			return c.kind, c.who
+		}
+		k, w := onOf(p)
+		onMemo[p.ID] = onCacheEntry{kind: k, who: w}
+		return k, w
+	}
+
+	billingMemo := make(map[string]string, len(providers))
+	billingOf := func(p provider.Provider) string {
+		if b, ok := billingMemo[p.ID]; ok {
+			return b
+		}
+		b := p.BillingKind()
+		billingMemo[p.ID] = b
+		return b
+	}
+
+	type availIndex struct {
+		byLower    map[string]bool
+		nonASCIIID bool
+	}
+	availMemo := make(map[string]availIndex)
+	freeMemo := make(map[[2]string]bool)
+	freeModelOf := func(p provider.Provider, model string) bool {
+		if p.CountFree {
+			return true
+		}
+		fk := [2]string{p.ID, model}
+		if v, ok := freeMemo[fk]; ok {
+			return v
+		}
+		ai, ok := availMemo[p.ID]
+		if !ok {
+			avail := provider.KeptListing(p).Available
+			ai = availIndex{byLower: make(map[string]bool, len(avail))}
+			for _, m := range avail {
+				if !ai.nonASCIIID && !isASCIIModel(m.ID) {
+					ai.nonASCIIID = true
+				}
+				lk := strings.ToLower(m.ID)
+				if _, seen := ai.byLower[lk]; !seen {
+					ai.byLower[lk] = m.Free
+				}
+			}
+			availMemo[p.ID] = ai
+		}
+		if !ai.nonASCIIID && isASCIIModel(model) {
+			if free, found := ai.byLower[strings.ToLower(model)]; found && free {
+				freeMemo[fk] = true
+				return true
+			}
+		} else {
+			for _, m := range provider.KeptListing(p).Available {
+				if strings.EqualFold(m.ID, model) {
+					if m.Free {
+						freeMemo[fk] = true
+						return true
+					}
+					break
+				}
+			}
+		}
+		pr, listed, _ := pricerOf(p).Prices(set, model)
+		free := listed && pr.Input == 0 && pr.Output == 0 && pr.CacheRead == 0 && pr.CacheWrite == 0
+		freeMemo[fk] = free
+		return free
+	}
+
 	// ModelTest read once for each provider: the page says why a member's
 	// model can't be tested on its own, on every one of its rows, and tests
 	// a model of a group not saved yet from the models list too (#4540)
-	tests := map[string]string{}
+	tests := make(map[string]string, len(providers))
 	testWhy := func(p provider.Provider) string {
 		if why, ok := tests[p.ID]; ok {
 			return why
@@ -514,39 +672,51 @@ func groupsState() groupsJSON {
 		}
 	}
 	out.Deciders = deciderRefs(testWhyOf)
-	out.Accounts = groupAccounts(all)
+	out.Accounts = groupAccountsIn(all, providers)
 	out.GatewayKeys = groupKeys()
 	served := provider.Served()
-	chat := map[string]bool{}
-	set := settings.Shared() // the prices the user set, for each model's free tag
+
+	type chatHit struct {
+		entry *provider.Entry
+		ref   modelRef
+	}
+	byChat := make(map[string]chatHit, len(served))
+	servedGroup := make(map[string]*provider.Entry)
 	ultra := sync.OnceValue(provider.UltraModels)
-	for _, e := range served {
-		if e.Group == "" {
-			chat[e.ID] = true
-			ref := servedRef(e, set)
-			ref.UltraOK = ref.CanFast && provider.UltraOn(*e.Provider, e.Model, ultra())
-			ref.ModelTest = testWhyOf(*e.Provider, e.Model)
-			outs := e.Outputs
-			if outs == nil {
-				outs = []string{} // a chat entry: its fetched row isn't read again
+	for i := range served {
+		e := &served[i]
+		if e.Group != "" {
+			if _, ok := servedGroup[e.Group]; !ok {
+				servedGroup[e.Group] = e
 			}
-			ref.Makes = provider.MakesOnly(*e.Provider, e.Model, outs)
-			out.Models = append(out.Models, ref)
+			continue
 		}
+		ref := servedRefWith(*e, set, pricerOf(*e.Provider))
+		ref.UltraOK = ref.CanFast && provider.UltraOn(*e.Provider, e.Model, ultra())
+		ref.ModelTest = testWhyOf(*e.Provider, e.Model)
+		outs := e.Outputs
+		if outs == nil {
+			outs = []string{} // a chat entry: its fetched row isn't read again
+		}
+		ref.Makes = provider.MakesOnly(*e.Provider, e.Model, outs)
+		if _, ok := byChat[e.ID]; !ok {
+			byChat[e.ID] = chatHit{entry: e, ref: ref}
+		}
+		out.Models = append(out.Models, ref)
 	}
 	// the image models, as Settings › Models › Images lists them: each provider's
 	// Drawers less those unticked in its editor, but one a group names
 	// already, so its card still reads it. draws: every one, an unticked
 	// one included, which draws all the same
 	draws := map[string]provider.Provider{}
-	for _, p := range provider.All() {
+	for _, p := range providers {
 		if !p.On() || p.DecideOnly() {
 			continue
 		}
-		for _, m := range gateway.Drawers(p) {
+		for _, m := range gateway.DrawersOf(p, func() []catalog.Model { return provider.KeptListing(p).Available }) {
 			ref := p.ID + "/" + m.ID
 			draws[ref] = p
-			if chat[ref] || p.DrawerHidden(m.ID) && !named[ref] {
+			if _, isChat := byChat[ref]; isChat || p.DrawerHidden(m.ID) && !named[ref] {
 				continue
 			}
 			out.Drawers = append(out.Drawers, modelRef{ID: ref, Name: cmp.Or(m.Name, m.ID), Provider: p.ID, PName: p.Name, Icon: p.Icon, VendorPicks: gateway.VendorPicksDrawer(p), ModelTest: testWhy(p), Released: cmp.Or(m.Released, catalog.ReleasedOf(m.ID))})
@@ -555,9 +725,90 @@ func groupsState() groupsJSON {
 	shownRefs(set, out.Models)
 	shownRefs(set, out.Deciders)
 	shownRefs(set, out.Drawers)
+
+	deciderMemberMemo := map[string]bool{}
+	decidesGroup := func(g provider.Group) bool {
+		if !anyDecider || len(g.Members) == 0 {
+			return false
+		}
+		first := g.Members[0]
+		if provider.IsGroupRef(first) {
+			return g.Decides()
+		}
+		for _, raw := range g.Members {
+			if provider.IsGroupRef(raw) {
+				return g.Decides()
+			}
+			base, _ := provider.MemberAccount(raw)
+			if strings.IndexByte(base, ':') > 0 {
+				base, _ = provider.MemberEffort(base)
+			}
+			if v, ok := deciderMemberMemo[base]; ok {
+				if !v {
+					return false
+				}
+				continue
+			}
+			isDec := false
+			if anyOnDecider && provider.IsDecider(base) {
+				isDec = true
+			} else if pid, model, ok := strings.Cut(base, "/"); ok && model != "" {
+				if p := lookProvider(pid); p != nil && p.DecidesModel(model) {
+					isDec = true
+				}
+			}
+			deciderMemberMemo[base] = isDec
+			if !isDec {
+				return false
+			}
+		}
+		return true
+	}
+
+	patternHitMemo := map[string]provider.PatternHit{}
+	patternHitsOf := func(g provider.Group) []provider.PatternHit {
+		if len(g.Match) == 0 {
+			return nil
+		}
+		res := make([]provider.PatternHit, 0, len(g.Match))
+		for _, pat := range g.Match {
+			if h, ok := patternHitMemo[pat]; ok {
+				res = append(res, h)
+				continue
+			}
+			hs := provider.PatternHits(provider.Group{Match: []string{pat}})
+			if len(hs) > 0 {
+				patternHitMemo[pat] = hs[0]
+				res = append(res, hs[0])
+			}
+		}
+		return res
+	}
+
+	effortMemo := map[string][2]string{}
+	splitMember := func(id string) (of, effort, acct string) {
+		base, acct := provider.MemberAccount(id)
+		if strings.IndexByte(base, ':') <= 0 {
+			return base, "", acct
+		}
+		if v, ok := effortMemo[base]; ok {
+			return v[0], v[1], acct
+		}
+		m, eff := provider.MemberEffort(base)
+		effortMemo[base] = [2]string{m, eff}
+		return m, eff, acct
+	}
+
+	type resolvedRoute struct {
+		p     provider.Provider
+		model string
+		ok    bool
+	}
+	resolvedMemo := map[string]resolvedRoute{}
+
 	// every provider's models read once for the groups, not once a group
 	// (#1762)
-	find := provider.GroupFinder()
+	find := groupsOnce(provider.GroupFinder())
 	refind := provider.FoundChanged()
 	for _, g := range all {
 		gj := groupJSON{Group: g, Info: []memberJSON{}, Holds: []string{}, Offers: []string{}, Shared: []string{}, Patterns: []provider.PatternHit{}, Refind: refind[g.ID]}
@@ -567,28 +818,25 @@ func groupsState() groupsJSON {
 			// which the Routing page couldn't draw (#1585)
 			gj.Members = []string{}
 		}
-		gj.Patterns = append(gj.Patterns, provider.PatternHits(g)...)
-		gj.Decides = g.Decides()
+		gj.Patterns = append(gj.Patterns, patternHitsOf(g)...)
+		gj.Decides = decidesGroup(g)
 		gj.Ref = g.Ref()
 		if g.Classifier != "" {
 			if why, at, ok := classifierFailure(g.ID, gateway.ClassifiersKey(g.Classifiers())); ok {
 				gj.ClassifierFailed = &classifierFailedJSON{Error: why, At: at}
 			}
-			if d, ok := groupDeciding(g.ID, time.Now()); ok {
+			if d, ok := groupDeciding(g.ID, now); ok {
 				gj.Deciding = &d
 			}
 		}
 		if g.Ruled() {
-			gj.Corrections = groupCorrections(g.ID, time.Now())
-			if m, ok := groupMoves(g.ID, time.Now()); ok {
+			gj.Corrections = groupCorrections(g.ID, now)
+			if m, ok := groupMoves(g.ID, now); ok {
 				gj.Moves = &m
 			}
 		}
-		for _, e := range served {
-			if e.Group == g.ID {
-				gj.Offers, gj.Shared = append(gj.Offers, e.Efforts...), append(gj.Shared, e.Shared...)
-				break
-			}
+		if e, ok := servedGroup[g.ID]; ok {
+			gj.Offers, gj.Shared = append(gj.Offers, e.Efforts...), append(gj.Shared, e.Shared...)
 		}
 		if _, ms, ok := find(provider.GroupPrefix + g.ID); ok {
 			gj.Windows = provider.MemberWindows(ms)
@@ -600,23 +848,19 @@ func groupsState() groupsJSON {
 				}
 			}
 		}
-		ultraModels := sync.OnceValue(provider.UltraModels)
 		for _, id := range g.Members {
 			m := memberJSON{ID: id}
 			if gid, ok := strings.CutPrefix(id, provider.GroupPrefix); ok {
 				// a group in the group: what agents see of it
 				m.Group = true
-				for _, e := range served {
-					if e.Group == gid {
-						_, ms, _ := find(id)
-						m.Ready, m.Name, m.Icon, m.On = true, e.Name, e.Provider.Icon, len(ms)
-						m.Context, m.Images, m.ImagesUnknown = e.Context, seesImages(e), imagesUnknown(e)
-						// the levels it offers agents: those every model in
-						// it has, not one of them its own
-						m.Efforts = e.Efforts
-						gj.Ready = gj.Ready || !g.IsOff(id)
-						break
-					}
+				if e, ok := servedGroup[gid]; ok {
+					_, ms, _ := find(id)
+					m.Ready, m.Name, m.Icon, m.On = true, e.Name, e.Provider.Icon, len(ms)
+					m.Context, m.Images, m.ImagesUnknown = e.Context, seesImages(*e), imagesUnknown(*e)
+					// the levels it offers agents: those every model in
+					// it has, not one of them its own
+					m.Efforts = e.Efforts
+					gj.Ready = gj.Ready || !g.IsOff(id)
 				}
 				if m.Name == "" {
 					m.Name = gid
@@ -624,45 +868,88 @@ func groupsState() groupsJSON {
 				gj.Info = append(gj.Info, m)
 				continue
 			}
-			of, effort := provider.MemberEffort(id)
+			of, effort, acct := splitMember(id)
 			m.Of, m.Effort = of, effort
-			if _, acct := provider.MemberAccount(id); acct != "" {
+			if acct != "" {
 				if pid, _, ok := strings.Cut(of, "/"); ok {
 					m.Account = pid + "/" + acct
 				}
 			}
-			if p, model, ok := provider.ResolveRoute(of); ok {
-				_, who := onOf(p)
+			clean := provider.ThroughSelf(strings.TrimSuffix(strings.TrimSpace(of), "[1m]"))
+			if hit, ok := byChat[clean]; ok {
+				p := *hit.entry.Provider
+				model := hit.entry.Model
+				_, who := onCached(p)
 				m.Ready, m.Provider, m.Name, m.Icon, m.Model, m.On = true, p.ID, p.Name, p.Icon, model, max(len(who), 1)
 				if m.Account != "" {
 					m.On = 1 // its own account alone
 				}
 				m.Cards = provider.RemoteCardOf(p, model)
-				m.CanFast = provider.CanFast(p, model)
-				m.OwnFast = m.CanFast && provider.OwnFast(p, model)
+				m.CanFast = hit.ref.CanFast
+				m.OwnFast = m.CanFast && hit.ref.OwnFast
 				m.Fast = m.CanFast && g.IsFast(id)
-				m.UltraOK = m.CanFast && provider.UltraOn(p, model, ultraModels())
+				m.UltraOK = hit.ref.UltraOK
 				m.Ultra = m.Fast && m.UltraOK && g.IsUltra(id)
-				m.Free = p.FreeModel(model)
-				m.Billing = p.BillingKind()
-				m.ModelTest = testWhyOf(p, model)
-				var outputs []string // nil: no chat entry of p's (MakesOnly)
-				for _, e := range served {
-					if e.Group == "" && e.Provider.ID == p.ID && e.Model == model {
-						m.Context, m.Images, m.ImagesUnknown = e.Context, seesImages(e), imagesUnknown(e)
-						m.Efforts = e.Efforts
-						if outputs = e.Outputs; outputs == nil {
-							outputs = []string{}
-						}
-						break
+				m.Free = freeModelOf(p, model)
+				m.Billing = billingOf(p)
+				m.ModelTest = hit.ref.ModelTest
+				m.Context, m.Images, m.ImagesUnknown = hit.ref.Context, hit.ref.Images, hit.ref.ImagesUnknown
+				m.Efforts = hit.ref.Efforts
+				m.Makes = hit.ref.Makes
+				gj.Ready = gj.Ready || !g.IsOff(id)
+				gj.Info = append(gj.Info, m)
+				continue
+			}
+			rr, seen := resolvedMemo[of]
+			if !seen {
+				if pid, _, hasSlash := strings.Cut(clean, "/"); hasSlash {
+					if p := lookProvider(pid); p != nil && (!p.On() || p.ServesNone()) {
+						rr = resolvedRoute{}
+						seen = true
 					}
 				}
-				m.Makes = provider.MakesOnly(p, model, outputs)
+				if !seen {
+					p, model, ok := provider.ResolveRoute(of)
+					rr = resolvedRoute{p: p, model: model, ok: ok}
+				}
+				resolvedMemo[of] = rr
+			}
+			if rr.ok {
+				p, model := rr.p, rr.model
+				_, who := onCached(p)
+				m.Ready, m.Provider, m.Name, m.Icon, m.Model, m.On = true, p.ID, p.Name, p.Icon, model, max(len(who), 1)
+				if m.Account != "" {
+					m.On = 1 // its own account alone
+				}
+				m.Cards = provider.RemoteCardOf(p, model)
+				if hit, ok := byChat[p.ID+"/"+model]; ok {
+					m.CanFast = hit.ref.CanFast
+					m.OwnFast = m.CanFast && hit.ref.OwnFast
+					m.Fast = m.CanFast && g.IsFast(id)
+					m.UltraOK = hit.ref.UltraOK
+					m.Ultra = m.Fast && m.UltraOK && g.IsUltra(id)
+					m.Free = freeModelOf(p, model)
+					m.Billing = billingOf(p)
+					m.ModelTest = hit.ref.ModelTest
+					m.Context, m.Images, m.ImagesUnknown = hit.ref.Context, hit.ref.Images, hit.ref.ImagesUnknown
+					m.Efforts = hit.ref.Efforts
+					m.Makes = hit.ref.Makes
+				} else {
+					m.CanFast = provider.CanFast(p, model)
+					m.OwnFast = m.CanFast && provider.OwnFast(p, model)
+					m.Fast = m.CanFast && g.IsFast(id)
+					m.UltraOK = m.CanFast && provider.UltraOn(p, model, ultra())
+					m.Ultra = m.Fast && m.UltraOK && g.IsUltra(id)
+					m.Free = freeModelOf(p, model)
+					m.Billing = billingOf(p)
+					m.ModelTest = testWhyOf(p, model)
+					m.Makes = provider.MakesOnly(p, model, nil)
+				}
 				gj.Ready = gj.Ready || !g.IsOff(id)
 			} else if p, ok := draws[of]; ok && effort == "" {
 				// an image model its provider's picks leave out: the group
 				// draws on it (gateway.drawingMembers)
-				_, who := onOf(p)
+				_, who := onCached(p)
 				_, model, _ := strings.Cut(of, "/")
 				m.Ready, m.Provider, m.Name, m.Icon, m.Model, m.On = true, p.ID, p.Name, p.Icon, model, max(len(who), 1)
 				m.ModelTest = testWhy(p)
@@ -670,7 +957,7 @@ func groupsState() groupsJSON {
 				m.Makes = cmp.Or(provider.MakesOnly(p, model, nil), provider.KindImage)
 				gj.Ready = gj.Ready || !g.IsOff(id)
 			} else if pid, model, ok := strings.Cut(of, "/"); ok {
-				if p, err := provider.Find(pid); err == nil && !p.On() {
+				if p := lookProvider(pid); p != nil && !p.On() {
 					m.ProviderOff, m.Provider, m.Name, m.Icon, m.Model = true, p.ID, p.Name, p.Icon, model
 					m.OffWhy, m.KeptTo = offWhy(*p)
 					m.ModelTest = testWhyOf(*p, model)
@@ -694,7 +981,7 @@ func groupsState() groupsJSON {
 		out.Skip = []string{}
 	}
 	out.Skippable = []skippableJSON{}
-	for _, p := range provider.All() {
+	for _, p := range providers {
 		if p.Ready() || slices.Contains(out.Skip, p.ID) {
 			out.Skippable = append(out.Skippable, skippableJSON{ID: p.ID, Name: p.Name, Icon: p.Icon})
 		}
@@ -704,11 +991,11 @@ func groupsState() groupsJSON {
 			out.Skippable = append(out.Skippable, skippableJSON{ID: id, Name: id})
 		}
 	}
-	for _, p := range provider.All() {
+	for _, p := range providers {
 		if !p.On() {
 			continue
 		}
-		if kind, who := onOf(p); kind == "account" && len(who) > 1 {
+		if kind, who := onCached(p); kind == "account" && len(who) > 1 {
 			out.Pools = append(out.Pools, poolJSON{Provider: p.ID, Name: p.Name, Icon: p.Icon, Kind: kind, Who: who, Routing: p.Routing, Affinity: p.Affinity, Sink: p.Sink})
 			continue
 		}

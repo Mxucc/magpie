@@ -100,7 +100,7 @@ func (m Member) Spelled() string {
 // colon and all: a catalog id, a model the user picked for its provider,
 // or one its provider lists.
 func isModel(entries []Entry, id string) bool {
-	if slices.ContainsFunc(entries, func(e Entry) bool { return e.ID == id || e.Model == id }) {
+	if len(entries) > 0 && indexOfEntries(entries).hasModelOrID(id) {
 		return true
 	}
 	// what the providers have, looked at once while a request holds them

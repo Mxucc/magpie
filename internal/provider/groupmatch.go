@@ -119,6 +119,16 @@ func (r rule) takes(e Entry) bool {
 // scope is compiled as a pattern of its own, and each model it matches
 // must be marked free besides.
 func compileRule(p string) (rule, error) {
+	if hit, ok := compiledRules.Load(p); ok {
+		c := hit.(cachedRule)
+		return c.r, c.err
+	}
+	r, err := compileRuleUncached(p)
+	compiledRules.Store(p, cachedRule{r: r, err: err})
+	return r, err
+}
+
+func compileRuleUncached(p string) (rule, error) {
 	scope, free := strings.CutPrefix(p, FreePrefix)
 	if !free {
 		x, err := compilePattern(p)
@@ -186,11 +196,16 @@ func matchesIn(entries []Entry, g Group) []string {
 		named[m] = true
 	}
 	var out []string
+	var seenOut map[string]bool
 	for _, e := range entries {
-		if named[e.ID] || slices.Contains(out, e.ID) {
+		if named[e.ID] || seenOut[e.ID] {
 			continue
 		}
 		if slices.ContainsFunc(res, func(r rule) bool { return r.takes(e) }) {
+			if seenOut == nil {
+				seenOut = make(map[string]bool)
+			}
+			seenOut[e.ID] = true
 			out = append(out, e.ID)
 		}
 	}

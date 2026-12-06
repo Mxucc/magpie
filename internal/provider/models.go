@@ -2132,6 +2132,9 @@ func (p Provider) Listing() Listing {
 // shared, so read only.
 func KeptListing(p Provider) Listing {
 	return keptOf("listing:"+p.ID, func() Listing {
+		if q := sharedProviderIndex().look(p.ID); q != nil {
+			p = *q
+		}
 		listingsBuilt.Add(1)
 		l := p.Listing()
 		return Listing{slices.Clip(l.Available), slices.Clip(l.Exposed), slices.Clip(l.Newest)}
@@ -2396,7 +2399,7 @@ func (p Provider) FreeModel(model string) bool {
 	if p.CountFree {
 		return true
 	}
-	for _, m := range p.Available() {
+	for _, m := range KeptListing(p).Available {
 		if strings.EqualFold(m.ID, model) {
 			if m.Free {
 				return true
@@ -4558,16 +4561,19 @@ func Resolve(id string) (Provider, string, bool) {
 		// built for each group an agent's settings name (the window's drift
 		// poll, every 15s)
 		entries := providerEntries()
-		if e, ok := entryIn(groupEntries(entries), id); ok {
+		ge := groupEntries(entries)
+		if e, ok := entryIn(ge, id); ok {
 			return *e.Provider, e.Model, true
 		}
-		if e, ok := entryIn(Catalog(), id); ok {
-			return *e.Provider, e.Model, true
+		if customIDs()["group"] {
+			if e, ok := entryIn(Catalog(), id); ok {
+				return *e.Provider, e.Model, true
+			}
 		}
 		// a group renamed from it (Former) answers for it, as routing does
 		if gid, ok := GroupIDOf(id); ok {
 			if g, ok := routedGroupOf(sharedGroupsIn(entries), gid); ok && g.ID != gid {
-				if e, ok := entryIn(groupEntries(entries), "group/"+g.ID); ok {
+				if e, ok := entryIn(ge, "group/"+g.ID); ok {
 					return *e.Provider, e.Model, true
 				}
 			}
@@ -4578,17 +4584,18 @@ func Resolve(id string) (Provider, string, bool) {
 }
 
 func resolveIn(entries []Entry, id string) (Provider, string, bool) {
-	// by index: an Entry, its Provider in it, is large, and a copy of each
-	// one looked past was most of a group's members resolved (membersIn)
-	for i := range entries {
-		if e := &entries[i]; e.ID == id {
-			return *e.Provider, e.Model, true
-		}
+	return resolveInIndexed(entries, indexOfEntries(entries), id)
+}
+
+func resolveInIndexed(entries []Entry, idx *entryIndex, id string) (Provider, string, bool) {
+	if i, ok := idx.firstByID[id]; ok {
+		e := &entries[i]
+		return *e.Provider, e.Model, true
 	}
 	if pid, model, ok := strings.Cut(id, "/"); ok {
 		// the providers a request holds (All): an agent's value of a
 		// model not listed lands here
-		if p := lookIn(sharedAll(), pid); p != nil {
+		if p := sharedProviderIndex().look(pid); p != nil {
 			if p.On() && !p.ServesNone() {
 				return p.clone(), model, true
 			}
@@ -4604,10 +4611,9 @@ func resolveIn(entries []Entry, id string) (Provider, string, bool) {
 			return Provider{}, "", false
 		}
 	}
-	for i := range entries {
-		if e := &entries[i]; e.Model == id {
-			return *e.Provider, e.Model, true // the first that serves it
-		}
+	if i, ok := idx.firstByModel[id]; ok {
+		e := &entries[i]
+		return *e.Provider, e.Model, true // the first that serves it
 	}
 	// not exposed, but some provider lists it
 	var found []Provider

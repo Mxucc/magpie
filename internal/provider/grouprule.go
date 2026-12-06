@@ -679,6 +679,13 @@ func Intents(rules []Rule, q RuleRequest) []string {
 // its context, which groupEntries already takes from its largest member
 // (#712), so a rule of length never lifts it there.
 func ruledEntry(e *Entry, g Group, ms []Member, entries []Entry) {
+	ruledEntryIndexed(e, g, ms, entries, indexOfEntries(entries))
+}
+
+func ruledEntryIndexed(e *Entry, g Group, ms []Member, entries []Entry, idx *entryIndex) {
+	if len(g.Rules) == 0 {
+		return
+	}
 	// of is what a member takes: a group in the group takes what every
 	// one of its models does
 	of := func(id string) (Entry, bool) {
@@ -688,21 +695,23 @@ func ruledEntry(e *Entry, g Group, ms []Member, entries []Entry) {
 			if m.ID != id && !slices.ContainsFunc(m.Also, func(o Member) bool { return o.ID == id }) {
 				continue // one of a later group in the group too (#2361)
 			}
-			for _, x := range entries {
-				if x.Provider.ID != m.Provider.ID || x.Model != m.Model {
-					continue
-				}
-				if !found {
-					out, found = x, true
-					break
-				}
-				if x.Context > 0 && (out.Context == 0 || x.Context < out.Context) {
-					out.Context = x.Context
-				}
-				out.Images = out.Images && x.Images
-				out.ImageInput = sharedImageInput(out.ImageInput, x.ImageInput)
-				break
+			j, ok := idx.firstByID[m.Provider.ID+"/"+m.Model]
+			if !ok {
+				j = idx.find(m.Provider.ID, m.Model)
 			}
+			if j < 0 {
+				continue
+			}
+			x := &entries[j]
+			if !found {
+				out, found = *x, true
+				continue
+			}
+			if x.Context > 0 && (out.Context == 0 || x.Context < out.Context) {
+				out.Context = x.Context
+			}
+			out.Images = out.Images && x.Images
+			out.ImageInput = sharedImageInput(out.ImageInput, x.ImageInput)
 		}
 		return out, found
 	}

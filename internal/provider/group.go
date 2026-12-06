@@ -644,7 +644,7 @@ var groupsBuilt atomic.Int64
 
 func buildGroupsIn(entries []Entry) []Group {
 	groupsBuilt.Add(1)
-	f := heldOf("file", load)
+	f := heldOf("file", storedFile)
 	var out []Group
 	hidden := map[string]bool{}
 	var have map[string]bool // the providers magpie has, switched off or not
@@ -669,9 +669,10 @@ func buildGroupsIn(entries []Entry) []Group {
 		}
 		if strings.HasPrefix(g.ID, "auto-") {
 			if have == nil {
-				have = map[string]bool{}
-				for _, p := range All() {
-					have[p.ID] = true
+				all := sharedAll()
+				have = make(map[string]bool, len(all))
+				for i := range all {
+					have[all[i].ID] = true
 				}
 			}
 			g = joined(withoutRemoved(g, have), found, entries)
@@ -682,8 +683,12 @@ func buildGroupsIn(entries []Entry) []Group {
 		out = slices.DeleteFunc(out, func(g Group) bool { return !g.Auto })
 	}
 	if !f.NoAutoGroups {
+		outIDs := make(map[string]bool, len(out))
+		for i := range out {
+			outIDs[out[i].ID] = true
+		}
 		for _, g := range found {
-			if slices.ContainsFunc(out, func(o Group) bool { return o.ID == g.ID }) {
+			if outIDs[g.ID] {
 				continue // the user changed it: theirs now
 			}
 			g.Hidden = hidden[g.ID]
@@ -692,6 +697,9 @@ func buildGroupsIn(entries []Entry) []Group {
 	}
 	same := heldSettings().ModelSameAs
 	for i := range out {
+		if out[i].Auto && out[i].Spelled != "" {
+			continue
+		}
 		out[i].Spelled = spelledIn(out[i], same)
 	}
 	return orderedGroups(out, f.GroupOrder)
@@ -847,7 +855,7 @@ func (g Group) own() Group {
 // more than one provider serves is a group of them (autoGroups), and one
 // provider alone too while AutoGroupsOfOneOn. It is on until the user
 // turns it off.
-func AutoGroupsOn() bool { return !load().NoAutoGroups }
+func AutoGroupsOn() bool { return !storedFile().NoAutoGroups }
 
 // SetAutoGroups turns the groups magpie finds on its own on or off, all of
 // them at once (蓝猫 on Discord: they could only be removed one by one).
@@ -908,7 +916,7 @@ func foundHeld(all []Group, gone func(Group) bool) error {
 // AutoGroupsOfOneOn reports whether magpie finds a group for a model only
 // one provider serves too (SetAutoGroupsOfOne). It is off until the user
 // turns it on.
-func AutoGroupsOfOneOn() bool { return load().AutoGroupsOfOne }
+func AutoGroupsOfOneOn() bool { return storedFile().AutoGroupsOfOne }
 
 // SetAutoGroupsOfOne makes a model only one provider serves a group magpie
 // finds too, or no longer (realLemonawa on X). On, auto/<model> is there
@@ -1164,7 +1172,7 @@ func GoneAutoGroup(ref string) bool {
 // asked for that (AutoGroupsOfOne).
 func foundGroups(entries []Entry) []Group {
 	least := 2
-	if heldOf("file", load).AutoGroupsOfOne {
+	if heldOf("file", storedFile).AutoGroupsOfOne {
 		least = 1
 	}
 	return foundGroupsOf(entries, least)
@@ -1173,7 +1181,7 @@ func foundGroups(entries []Entry) []Group {
 // foundGroupsOf is foundGroups of the models at least that many providers
 // serve.
 func foundGroupsOf(entries []Entry, least int) []Group {
-	return autoGroupsOf(unskipped(foundFrom(entries, heldOffEntries()), heldOf("file", load).AutoGroupSkip), heldSettings().ModelSameAs, least)
+	return autoGroupsOf(unskipped(foundFrom(entries, heldOffEntries()), heldOf("file", storedFile).AutoGroupSkip), heldSettings().ModelSameAs, least)
 }
 
 // unskipped is entries without the models of the providers skip names:
@@ -1187,7 +1195,7 @@ func unskipped(entries []Entry, skip []string) []Entry {
 
 // AutoGroupSkip are the providers the user keeps out of the groups magpie
 // finds (SetAutoGroupSkip).
-func AutoGroupSkip() []string { return slices.Clone(load().AutoGroupSkip) }
+func AutoGroupSkip() []string { return slices.Clone(storedFile().AutoGroupSkip) }
 
 // SetAutoGroupSkip keeps the providers ids names out of the groups magpie
 // finds, and every other back in: none of their models is in a found
@@ -1225,9 +1233,10 @@ func foundFrom(entries, idle []Entry) []Entry {
 	if len(idle) == 0 {
 		return entries
 	}
-	at := map[string]int{}
-	for i, p := range All() {
-		at[p.ID] = i
+	all := sharedAll()
+	at := make(map[string]int, len(all))
+	for i := range all {
+		at[all[i].ID] = i
 	}
 	pos := func(e Entry) int {
 		if i, ok := at[e.Provider.ID]; ok {
@@ -1533,8 +1542,8 @@ func groupNamed(all []Group, id string) (string, bool) {
 func GroupFinder() func(id string) (Group, []Member, bool) {
 	var (
 		entries []Entry
-		all     []Group
-		find    entryOf
+		idx     *entryIndex
+		gidx    groupIndex
 		read    bool
 	)
 	return func(id string) (Group, []Member, bool) {
@@ -1547,12 +1556,13 @@ func GroupFinder() func(id string) (Group, []Member, bool) {
 		}
 		if !read {
 			entries, read = providerEntries(), true
-			all, find = sharedGroupsIn(entries), heldFrom("entries by", entries, entriesBy)
+			idx = indexOfEntries(entries)
+			gidx = buildGroupIndex(sharedGroupsIn(entries))
 		}
-		if g, ok := routedGroupOf(all, gid); ok && !g.Disabled {
+		if g, ok := gidx.routedOf(gid); ok && !g.Disabled {
 			groupsFound.Add(1)
 			g = cloneGroup(g)
-			return g, membersFound(entries, find, all, g, disabledNow(), nil), true
+			return g, membersFoundIndexed(entries, idx, gidx, g, disabledNow(), nil), true
 		}
 		return Group{}, nil, false
 	}
@@ -1587,10 +1597,10 @@ func FindGroupAlso(id string, also func(p Provider, model string) bool) (Group, 
 		return Group{}, nil, false
 	}
 	entries := providerEntries()
-	all := sharedGroupsIn(entries)
-	if g, ok := routedGroupOf(all, gid); ok && !g.Disabled {
+	gidx := buildGroupIndex(sharedGroupsIn(entries))
+	if g, ok := gidx.routedOf(gid); ok && !g.Disabled {
 		g = cloneGroup(g)
-		return g, membersFound(entries, heldFrom("entries by", entries, entriesBy), all, g, disabledNow(), also), true
+		return g, membersFoundIndexed(entries, indexOfEntries(entries), gidx, g, disabledNow(), also), true
 	}
 	return Group{}, nil, false
 }
@@ -1656,7 +1666,7 @@ func membersIn(entries []Entry, all []Group, g Group) []Member {
 
 // membersOff is membersIn less the models off reports.
 func membersOff(entries []Entry, all []Group, g Group, off func(pid, model string) bool) []Member {
-	return membersFound(entries, entriesBy(entries), all, g, off, nil)
+	return membersFoundIndexed(entries, indexOfEntries(entries), buildGroupIndex(all), g, off, nil)
 }
 
 // membersFound is membersOff with entries' index made already: GroupFinder
@@ -1664,6 +1674,15 @@ func membersOff(entries []Entry, all []Group, g Group, off func(pid, model strin
 // most of what the Providers page spent on groups. A model also says is
 // the group's whatever p's picks are (FindDrawingGroup); nil for none.
 func membersFound(entries []Entry, find entryOf, all []Group, g Group, off func(pid, model string) bool, also func(p Provider, model string) bool) []Member {
+	idx := indexOfEntries(entries)
+	return membersFoundWith(entries, idx, find, buildGroupIndex(all), g, off, also)
+}
+
+func membersFoundIndexed(entries []Entry, idx *entryIndex, gidx groupIndex, g Group, off func(pid, model string) bool, also func(p Provider, model string) bool) []Member {
+	return membersFoundWith(entries, idx, idx.find, gidx, g, off, also)
+}
+
+func membersFoundWith(entries []Entry, idx *entryIndex, find entryOf, gidx groupIndex, g Group, off func(pid, model string) bool, also func(p Provider, model string) bool) []Member {
 	// made at the group's own count: a Member is large, and growing out
 	// by append was 9 MB of what forty polls of the Providers page
 	// allocated with real accounts. A group in it can add more.
@@ -1679,7 +1698,7 @@ func membersFound(entries []Entry, find entryOf, all []Group, g Group, off func(
 		redact = RedactWith(redact, g.Redact)
 		for _, id := range g.routes() {
 			if gid, ok := strings.CutPrefix(id, GroupPrefix); ok {
-				sub, ok := groupOf(all, gid)
+				sub, ok := gidx.groupOf(gid)
 				if !ok || sub.Disabled || slices.Contains(in, gid) || len(via) >= maxNest {
 					continue // gone, switched off, a loop, or deeper than anyone nests
 				}
@@ -1690,9 +1709,9 @@ func membersFound(entries []Entry, find entryOf, all []Group, g Group, off func(
 				continue
 			}
 			model, effort := memberEffortIn(entries, id)
-			p, m, ok := resolveAlso(entries, model, also)
+			p, m, ok := resolveAlsoIndexed(entries, idx, model, also)
 			if ok && unpicked(find, p, m) {
-				m = listedSpelling(entries, p.ID, m)
+				m = idx.spelling(entries, p.ID, m)
 			}
 			if !ok || unpicked(find, p, m) && (also == nil || !also(p, m)) {
 				continue // none serves it, or the user unchecked it (#3911)
@@ -1740,14 +1759,18 @@ func membersFound(entries []Entry, find entryOf, all []Group, g Group, off func(
 // is the route's check for that kind, and a chat group passes nil, so Select
 // none still stays out of chat groups.
 func resolveAlso(entries []Entry, id string, also func(p Provider, model string) bool) (Provider, string, bool) {
-	if p, model, ok := resolveIn(entries, id); ok || also == nil {
+	return resolveAlsoIndexed(entries, indexOfEntries(entries), id, also)
+}
+
+func resolveAlsoIndexed(entries []Entry, idx *entryIndex, id string, also func(p Provider, model string) bool) (Provider, string, bool) {
+	if p, model, ok := resolveInIndexed(entries, idx, id); ok || also == nil {
 		return p, model, ok
 	}
 	pid, model, ok := strings.Cut(id, "/")
 	if !ok {
 		return Provider{}, "", false
 	}
-	p := lookIn(sharedAll(), pid)
+	p := sharedProviderIndex().look(pid)
 	if p == nil || !p.On() || !also(*p, model) {
 		return Provider{}, "", false
 	}
@@ -1781,12 +1804,7 @@ func unpicked(find entryOf, p Provider, m string) bool {
 // left every agent's picker with no word of why (@CHENGJIAHEGOXIS on X).
 // Asked only once the exact one is missing.
 func listedSpelling(entries []Entry, pid, m string) string {
-	for i := range entries {
-		if e := &entries[i]; e.Provider.ID == pid && e.Model != m && strings.EqualFold(e.Model, m) {
-			return e.Model
-		}
-	}
-	return m
+	return indexOfEntries(entries).spelling(entries, pid, m)
 }
 
 // ResolveRoute is Resolve for a model a route names, a routing group's
@@ -1795,21 +1813,12 @@ func listedSpelling(entries []Entry, pid, m string) string {
 // Resolve, which still takes it.
 func ResolveRoute(id string) (Provider, string, bool) {
 	entries := providerEntries()
-	p, m, ok := resolveIn(entries, ThroughSelf(strings.TrimSuffix(strings.TrimSpace(id), "[1m]")))
-	// one pass for the one model, not a map of every entry (entriesBy):
-	// a request asks it for each fallback it may go to
-	find := func(pid, model string) int {
-		for i := range entries {
-			if entries[i].Provider.ID == pid && entries[i].Model == model {
-				return i
-			}
-		}
-		return -1
+	idx := indexOfEntries(entries)
+	p, m, ok := resolveInIndexed(entries, idx, ThroughSelf(strings.TrimSuffix(strings.TrimSpace(id), "[1m]")))
+	if ok && unpicked(idx.find, p, m) {
+		m = idx.spelling(entries, p.ID, m)
 	}
-	if ok && unpicked(find, p, m) {
-		m = listedSpelling(entries, p.ID, m)
-	}
-	if !ok || unpicked(find, p, m) {
+	if !ok || unpicked(idx.find, p, m) {
 		return Provider{}, "", false
 	}
 	return p, m, true
@@ -1822,19 +1831,12 @@ func ResolveRoute(id string) (Provider, string, bool) {
 // others (JNDliuliuM on X: Codex CLI still on it after a restart).
 func Unpicked(id string) (pid string, ok bool) {
 	entries := providerEntries()
-	p, m, found := resolveIn(entries, ThroughSelf(strings.TrimSuffix(strings.TrimSpace(id), "[1m]")))
+	idx := indexOfEntries(entries)
+	p, m, found := resolveInIndexed(entries, idx, ThroughSelf(strings.TrimSuffix(strings.TrimSpace(id), "[1m]")))
 	if !found {
 		return "", false
 	}
-	find := func(pid, model string) int {
-		for i := range entries {
-			if entries[i].Provider.ID == pid && entries[i].Model == model {
-				return i
-			}
-		}
-		return -1
-	}
-	if !unpicked(find, p, m) {
+	if !unpicked(idx.find, p, m) {
 		return "", false
 	}
 	return p.ID, true
@@ -1866,16 +1868,7 @@ type entryOf func(pid, model string) int
 // entriesBy is entryOf for entries, looked up in a map built once rather
 // than by a pass over every entry for each member of each group.
 func entriesBy(entries []Entry) entryOf {
-	at := make(map[[2]string]int, len(entries))
-	for i := range entries {
-		at[[2]string{entries[i].Provider.ID, entries[i].Model}] = i
-	}
-	return func(pid, model string) int {
-		if i, ok := at[[2]string{pid, model}]; ok {
-			return i
-		}
-		return -1
-	}
+	return indexOfEntries(entries).find
 }
 
 // groupSharedKimi gives a group what the providers' lists say of a model
@@ -1907,13 +1900,16 @@ func groupSharedKimi(e *Entry, ms []Member, entries []Entry, find entryOf) {
 
 func buildGroupEntries(entries []Entry) []Entry {
 	var out []Entry
-	all := groupsIn(entries)
-	find := entriesBy(entries)
+	all := sharedGroupsIn(entries)
+	idx := indexOfEntries(entries)
+	find := idx.find
+	gidx := buildGroupIndex(all)
+	off := disabledNow()
 	for _, g := range all {
 		if g.Hidden || g.Disabled {
 			continue
 		}
-		ms := membersIn(entries, all, g)
+		ms := membersFoundIndexed(entries, idx, gidx, g, off, nil)
 		if len(ms) == 0 || DecisionGroup(ms) {
 			continue // a decision group answers System One, no agent's conversation
 		}
@@ -2076,7 +2072,7 @@ func buildGroupEntries(entries []Entry) []Entry {
 			e.Images = false
 		}
 		largest := e.Context
-		ruledEntry(&e, g.Live(), ms, entries)
+		ruledEntryIndexed(&e, g.Live(), ms, entries, idx)
 		if e.Context != largest {
 			// lifted by a rule of length to what its members fit, which
 			// is no member's typed window

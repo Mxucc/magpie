@@ -94,6 +94,16 @@ type heldValue struct {
 
 func init() {
 	catalog.Forget = Changed
+	prevUserSame := catalog.UserSame
+	catalog.UserSame = func(bare string) (string, bool) {
+		if holdingNow() {
+			return settings.SameAsIn(heldSettings().ModelSameAs, bare)
+		}
+		if prevUserSame != nil {
+			return prevUserSame(bare)
+		}
+		return "", false
+	}
 	// a plugin's sign-in saved or renewed, a plugin added, and the models
 	// a plugin lists once the host has answered: the catalog may be
 	// another, so the model lists agents keep in their own files follow,
@@ -360,13 +370,46 @@ var keptFor = time.Minute
 // gone by. Held for heldFor alone, an agent's requests a few seconds apart
 // each built them all again from every provider's models and accounts
 // (~725 MB of allocations in 300s of a gateway in use). What it gives is
-// shared, as what heldOf gives: only for reading. Two requests building
-// one at once each build it; none waits on another.
+// shared, as what heldOf gives: only for reading. Concurrent callers that
+// miss the same key together share one build through flight (inFlight).
 var kept struct {
 	sync.Mutex
-	stamp Stamp
-	at    time.Time
-	of    map[string]any
+	stamp  Stamp
+	at     time.Time
+	of     map[string]any
+	flight map[keptKey]*keptCall
+}
+
+type keptKey struct {
+	key string
+	at  *Entry
+	n   int
+}
+
+type keptCall struct {
+	building *inFlight
+	v        any
+	fresh    bool
+}
+
+func (c *keptCall) wait(d time.Duration) bool {
+	ended, stop := c.building.ended()
+	defer stop()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ended:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+func stampFresh(st Stamp) bool {
+	held.Lock()
+	ok := held.gen == st.gen && (held.stampAt.IsZero() || held.stamp == st.roots)
+	held.Unlock()
+	return ok && filememo.Gen() == st.fgen && environSum() == st.env
 }
 
 // keptOf is what build gives, kept across requests (kept) while one holds
@@ -378,29 +421,74 @@ func keptOf[T any](key string, build func() T) T {
 // keptFit is keptOf, taking what is kept only where fits says it is
 // still the one wanted.
 func keptFit[T any](key string, fits func(any) bool, build func() T) T {
+	return keptFitAt(keptKey{key: key}, nil, fits, build)
+}
+
+func keptFitAt[T any](fk keptKey, valid func() bool, fits func(any) bool, build func() T) T {
 	if !holdingNow() {
 		return build()
 	}
-	st := StampNow()
-	kept.Lock()
-	if kept.stamp != st || time.Since(kept.at) >= keptFor {
-		kept.stamp, kept.at, kept.of = st, time.Now(), nil
-	}
-	if v, ok := kept.of[key]; ok && fits(v) {
+	var st Stamp
+	for round := 0; ; round++ {
+		st = StampNow()
+		kept.Lock()
+		if kept.stamp != st {
+			kept.stamp, kept.at, kept.of, kept.flight = st, time.Now(), nil, nil
+		} else if time.Since(kept.at) >= keptFor {
+			kept.at, kept.of = time.Now(), nil
+		}
+		if v, ok := kept.of[fk.key]; ok && fits(v) {
+			kept.Unlock()
+			return v.(T)
+		}
+		c := kept.flight[fk]
+		if c == nil {
+			break
+		}
 		kept.Unlock()
-		return v.(T)
+		if round == heldRounds || !c.wait(heldWait) {
+			return build()
+		}
+		if c.fresh {
+			if fits(c.v) {
+				return c.v.(T)
+			}
+			return build()
+		}
+		if !holdingNow() || (valid != nil && !valid()) {
+			return build()
+		}
 	}
+	c := &keptCall{building: newInFlight()}
+	if kept.flight == nil {
+		kept.flight = map[keptKey]*keptCall{}
+	}
+	kept.flight[fk] = c
 	kept.Unlock()
-	// built from what is there after st was taken: never older than st,
-	// and a write meanwhile moves the stamp the next look takes
+	defer func() {
+		kept.Lock()
+		if kept.flight[fk] == c {
+			delete(kept.flight, fk)
+		}
+		kept.Unlock()
+		c.building.end()
+	}()
 	v := build()
+	fresh := stampFresh(st) && (valid == nil || valid())
 	kept.Lock()
-	if kept.stamp == st {
+	c.v, c.fresh = v, fresh && kept.stamp == st
+	if c.fresh && keptFor > 0 {
 		if kept.of == nil {
 			kept.of = map[string]any{}
+			if time.Since(kept.at) >= keptFor {
+				kept.at = time.Now()
+			}
 		}
-		kept.of[key] = v
+		kept.of[fk.key] = v
 		armStaleSweep()
+	}
+	if kept.flight[fk] == c {
+		delete(kept.flight, fk)
 	}
 	kept.Unlock()
 	return v
@@ -536,15 +624,21 @@ func heldFrom[T any](key string, entries []Entry, build func([]Entry) T) T {
 			return f.v
 		}
 	}
-	gen := held.gen
+	gen, fgen, env := held.gen, filememo.Gen(), held.env
 	held.Unlock()
-	f := keptFit(key, func(v any) bool {
+	valid := func() bool {
+		held.Lock()
+		ok := held.gen == gen
+		held.Unlock()
+		return ok && filememo.Gen() == fgen && environSum() == env
+	}
+	f := keptFitAt(keptKey{key: key, at: at, n: len(entries)}, valid, func(v any) bool {
 		f, ok := v.(fromEntries[T])
 		return ok && f.at == at && f.n == len(entries)
 	}, func() fromEntries[T] { return fromEntries[T]{at, len(entries), build(entries)} })
 	v := f.v
 	held.Lock()
-	if held.holds > 0 && held.gen == gen {
+	if held.holds > 0 && held.gen == gen && filememo.Gen() == fgen && held.env == env {
 		if held.built == nil {
 			held.built = map[string]heldValue{}
 		}

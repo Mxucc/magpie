@@ -27,7 +27,12 @@ var sameMemo struct {
 // sameAsBare is the model the user said a model of this bare id is the
 // same as, at any provider: the first, by provider id, of those saying so.
 func sameAsBare(bare string) (string, bool) {
-	same := Shared().ModelSameAs
+	return SameAsIn(Shared().ModelSameAs, bare)
+}
+
+// SameAsIn is sameAsBare over an already-read ModelSameAs map, so a caller
+// holding settings for a request looks at the disk once rather than per model.
+func SameAsIn(same map[string]string, bare string) (string, bool) {
 	if len(same) == 0 {
 		return "", false
 	}
