@@ -3,10 +3,13 @@ package gui
 import (
 	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -221,4 +224,186 @@ func BenchmarkGroupsState300ProvidersWarm(b *testing.B) {
 			b.Fatalf("got %d groups", len(st.Groups))
 		}
 	}
+}
+
+// Saving providers-state.json on GET /api/providers writes to magpie's own
+// cache folder and must not call filememo.Forget, which dropped every held
+// catalog and woke every watcher on each Providers poll.
+func TestProvidersPollKeepsFilememo(t *testing.T) {
+	sandboxHome(t)
+	forgetLastProviders()
+	t.Cleanup(forgetLastProviders)
+	if _, err := provider.Add(provider.Provider{
+		ID:     "own",
+		Name:   "Own",
+		Chat:   "http://127.0.0.1:9/v1",
+		Key:    "sk-own",
+		Models: []string{"gpt-5.4"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := Handler(nil, nil)
+	w := filememo.Written()
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/api/providers", nil))
+	if rec.Code != 200 {
+		t.Fatalf("GET /api/providers: %d %s", rec.Code, rec.Body)
+	}
+	select {
+	case <-w:
+		t.Fatal("GET /api/providers triggered filememo.Forget while caching providers-state.json")
+	default:
+	}
+}
+
+// Vendor quota reads and traffic counters wait on network sockets or read
+// atomics rather than scanning session history, so they must not enter
+// tightenGC (which narrows GOMAXPROCS and sets GOGC=10 process-wide).
+func TestReadsUsageHistoryScope(t *testing.T) {
+	for _, wantTrue := range []string{
+		"/api/usage",
+		"/api/usage/requests",
+		"/api/usage/requests.csv",
+		"/api/usage/requests/export",
+		"/api/usage/requests/content",
+		"/api/usage/mcp",
+		"/api/usage/heatmap",
+		"/api/usage/groups",
+		"/api/sessions",
+		"/api/sessions/123",
+	} {
+		if !readsUsageHistory(wantTrue) {
+			t.Errorf("readsUsageHistory(%q) = false, want true", wantTrue)
+		}
+	}
+	for _, wantFalse := range []string{
+		"/api/usage/quotas",
+		"/api/usage/quotas/refresh",
+		"/api/usage/traffic",
+		"/api/usage/checkins/off",
+		"/api/groups",
+		"/api/providers",
+	} {
+		if readsUsageHistory(wantFalse) {
+			t.Errorf("readsUsageHistory(%q) = true, want false", wantFalse)
+		}
+	}
+}
+
+func BenchmarkAllPages411Providers2400Groups(b *testing.B) {
+	home := b.TempDir()
+	b.Setenv("HOME", home)
+	b.Setenv("USERPROFILE", home)
+	cfgDir := filepath.Join(home, ".config")
+	b.Setenv("XDG_CONFIG_HOME", cfgDir)
+	b.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	b.Setenv("MAGPIE_NO_ACCOUNTS", "1")
+
+	const nProviders = 411
+	const nModels = 15
+	const nGroups = 2400
+
+	models := make([]string, nModels)
+	for m := range nModels {
+		models[m] = fmt.Sprintf("gpt-5-%02d", m)
+	}
+	type rawFile struct {
+		Providers []provider.Provider `json:"providers"`
+		Groups    []provider.Group    `json:"groups"`
+	}
+	doc := rawFile{
+		Providers: make([]provider.Provider, 0, nProviders),
+		Groups:    make([]provider.Group, 0, nGroups),
+	}
+	for p := range nProviders {
+		doc.Providers = append(doc.Providers, provider.Provider{
+			ID:     fmt.Sprintf("prov-%03d", p),
+			Name:   fmt.Sprintf("Provider %03d", p),
+			Key:    "sk-test",
+			Chat:   "http://127.0.0.1:9/v1",
+			Models: models,
+			Off:    p >= 282,
+		})
+	}
+	for g := range nGroups {
+		var members []string
+		if g%5 == 0 {
+			// Dead / unserved group with disabled provider only.
+			members = append(members, fmt.Sprintf("prov-%03d/gpt-5-00", 282+(g%129)))
+		} else {
+			for k := range 6 {
+				pid := (g*7 + k) % 282
+				mid := (g + k) % nModels
+				members = append(members, fmt.Sprintf("prov-%03d/gpt-5-%02d", pid, mid))
+			}
+		}
+		doc.Groups = append(doc.Groups, provider.Group{
+			ID:      fmt.Sprintf("tier-%04d", g),
+			Name:    fmt.Sprintf("Tier %04d", g),
+			Members: members,
+			Routing: provider.Ordered,
+		})
+	}
+	if err := os.MkdirAll(filepath.Dir(provider.Path()), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(provider.Path(), raw, 0o600); err != nil {
+		b.Fatal(err)
+	}
+	provider.Changed()
+	now := time.Now()
+
+	// Warm once so the 1-minute held catalog reflects steady-state navigation.
+	_ = groupsState()
+
+	b.Run("groupsStateWarm", func(b *testing.B) {
+		for range b.N {
+			st := groupsState()
+			if len(st.Groups) < nGroups {
+				b.Fatalf("groups=%d", len(st.Groups))
+			}
+		}
+	})
+	b.Run("providersStateWarm", func(b *testing.B) {
+		for range b.N {
+			u1, u2 := provider.Hold(), filememo.Hold()
+			st := providersState()
+			u2()
+			u1()
+			if len(st.Providers) != nProviders {
+				b.Fatalf("providers=%d", len(st.Providers))
+			}
+		}
+	})
+	b.Run("dearMembersWarm", func(b *testing.B) {
+		for range b.N {
+			u := provider.Hold()
+			_ = dearMembers(now)
+			u()
+		}
+	})
+	b.Run("groupModelsWarm", func(b *testing.B) {
+		for range b.N {
+			u := provider.Hold()
+			m := groupModels()
+			u()
+			if len(m) == 0 {
+				b.Fatal("empty groupModels")
+			}
+		}
+	})
+	b.Run("unservedGroupsWarm", func(b *testing.B) {
+		for range b.N {
+			u := provider.Hold()
+			ug := provider.UnservedGroups("codex")
+			u()
+			if len(ug) < nGroups {
+				b.Fatalf("unserved=%d", len(ug))
+			}
+		}
+	})
 }

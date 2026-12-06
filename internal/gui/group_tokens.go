@@ -145,10 +145,14 @@ type spent struct {
 	xx      [3][3]float64
 	xy      [3]float64
 	yy      float64
+	fitted  bool
+	fitOK   bool
+	fitA    [3]float64
 }
 
 // add counts one call of m's tokens that cost credits.
 func (s *spent) add(credits float64, m tokenMix) {
+	s.fitted = false
 	s.credits += credits
 	s.tokens += m.tokens()
 	s.calls++
@@ -174,6 +178,16 @@ func (s *spent) fit() ([3]float64, bool) {
 	if s == nil || s.calls < fitCalls || !(s.credits > 0) {
 		return a, false
 	}
+	if s.fitted {
+		return s.fitA, s.fitOK
+	}
+	a, ok := s.solveFit()
+	s.fitted, s.fitA, s.fitOK = true, a, ok
+	return a, ok
+}
+
+func (s *spent) solveFit() ([3]float64, bool) {
+	var a [3]float64
 	var on []int
 	for i := range s.xx {
 		if s.xx[i][i] > 0 {
@@ -459,8 +473,9 @@ func pricesOf(cycle, days14 map[[2]string]*spent) map[[2]string]*spent {
 // members now (a group in it, its members too), by group id.
 func groupModels() map[string]map[string][]string {
 	out := map[string]map[string][]string{}
+	find := provider.GroupFinder()
 	for _, g := range provider.Groups() {
-		_, ms, ok := provider.FindGroup(g.Ref())
+		_, ms, ok := find(g.Ref())
 		if !ok {
 			continue
 		}

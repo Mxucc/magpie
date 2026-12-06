@@ -54,15 +54,30 @@ func UnservedGroups(agent string) []UnservedGroup {
 		return nil
 	}
 	shown, hidden := CatalogFor(agent)
-	in := func(list []Entry, gid string) (Entry, bool) {
-		i := slices.IndexFunc(list, func(e Entry) bool { return e.Group == gid })
-		if i < 0 {
-			return Entry{}, false
+	byGroup := func(list []Entry) map[string]Entry {
+		m := make(map[string]Entry, len(list))
+		for _, e := range list {
+			if e.Group != "" {
+				if _, dup := m[e.Group]; !dup {
+					m[e.Group] = e
+				}
+			}
 		}
-		return list[i], true
+		return m
 	}
+	shownBy, hiddenBy := byGroup(shown), byGroup(hidden)
 	// read only for a group the agent's lists keep out
-	listed := sync.OnceValue(func() []Entry { l, _ := ListedFor(agent); return l })
+	listed := sync.OnceValue(func() map[string]bool {
+		l, _ := ListedFor(agent)
+		m := make(map[string]bool, len(l))
+		for _, x := range l {
+			if x.Group != "" {
+				m[x.Group] = true
+			}
+		}
+		return m
+	})
+	whys := sync.OnceValue(func() map[string]unservedWhy { return unservedWhys(entries) })
 	_, only := PickedModels(agent)
 	var out []UnservedGroup
 	for _, g := range all {
@@ -70,15 +85,15 @@ func UnservedGroups(agent string) []UnservedGroup {
 			continue
 		}
 		u := UnservedGroup{Ref: GroupPrefix + g.ID, Name: g.Name}
-		if e, ok := in(shown, g.ID); ok {
+		if e, ok := shownBy[g.ID]; ok {
 			u.Icons = e.Icons
 			out = append(out, u)
 			continue
 		}
-		if e, ok := in(hidden, g.ID); ok {
+		if e, ok := hiddenBy[g.ID]; ok {
 			u.Icons = e.Icons
 			switch {
-			case !slices.ContainsFunc(listed(), func(x Entry) bool { return x.Group == g.ID }):
+			case !listed()[g.ID]:
 				u.Why = WhyGroupNarrowed
 			case only:
 				u.Why = WhyGroupNotPicked
@@ -88,23 +103,57 @@ func UnservedGroups(agent string) []UnservedGroup {
 			out = append(out, u)
 			continue
 		}
-		u.Icons, u.Why = whyUnserved(entries, all, g)
-		if u.Why == "" {
+		w := whys()[g.ID]
+		if w.why == "" {
 			continue // a decision group: no agent's conversation
 		}
+		u.Icons, u.Why = w.icons, w.why
 		out = append(out, u)
 	}
 	return out
+}
+
+type unservedWhy struct {
+	icons []string
+	why   string
+}
+
+func unservedWhys(entries []Entry) map[string]unservedWhy {
+	return heldFrom("unserved-whys", entries, func(entries []Entry) map[string]unservedWhy {
+		all := sharedGroupsIn(entries)
+		served := map[string]bool{}
+		for _, e := range groupEntries(entries) {
+			if e.Group != "" {
+				served[e.Group] = true
+			}
+		}
+		idx := indexOfEntries(entries)
+		gidx := buildGroupIndex(all)
+		off := disabledNow()
+		out := map[string]unservedWhy{}
+		for _, g := range all {
+			if g.Auto || g.Hidden || served[g.ID] {
+				continue
+			}
+			icons, why := whyUnservedWith(entries, idx, gidx, off, g)
+			out[g.ID] = unservedWhy{icons: icons, why: why}
+		}
+		return out
+	})
 }
 
 // whyUnserved is why g, of the user's, has no entry in the catalog, and
 // the icons of the providers its members name: "" when it is a decision
 // group, which answers System One and is offered to no agent.
 func whyUnserved(entries []Entry, all []Group, g Group) (icons []string, why string) {
+	return whyUnservedWith(entries, indexOfEntries(entries), buildGroupIndex(all), disabledNow(), g)
+}
+
+func whyUnservedWith(entries []Entry, idx *entryIndex, gidx groupIndex, off func(pid, model string) bool, g Group) (icons []string, why string) {
 	if g.Disabled {
 		why = WhyGroupOff
 	}
-	if ms := membersIn(entries, all, g); len(ms) > 0 {
+	if ms := membersFoundIndexed(entries, idx, gidx, g, off, nil); len(ms) > 0 {
 		if DecisionGroup(ms) {
 			return nil, ""
 		}
@@ -115,8 +164,7 @@ func whyUnserved(entries []Entry, all []Group, g Group) (icons []string, why str
 		}
 		return icons, cmp.Or(why, WhyGroupNoServer)
 	}
-	find := entriesBy(entries)
-	off := disabledNow()
+	find := idx.find
 	unticked, turnedOff := false, false
 	found, makers := 0, 0
 	for _, id := range g.routes() {
@@ -124,7 +172,7 @@ func whyUnserved(entries []Entry, all []Group, g Group) (icons []string, why str
 			continue
 		}
 		model, _ := memberEffortIn(entries, id)
-		p, m, ok := resolveIn(entries, model)
+		p, m, ok := resolveInIndexed(entries, idx, model)
 		if !ok {
 			continue
 		}
@@ -142,7 +190,7 @@ func whyUnserved(entries []Entry, all []Group, g Group) (icons []string, why str
 		switch {
 		case off(p.ID, m):
 			turnedOff = true
-		case unpicked(find, p, listedSpelling(entries, p.ID, m)):
+		case unpicked(find, p, idx.spelling(entries, p.ID, m)):
 			unticked = true
 		}
 	}

@@ -1235,11 +1235,43 @@ func providerInfo(p provider.Provider, agents []agentUse) providerJSON {
 	return providerInfoWith(p, p.Listing(), agents, desktopNumbers(agents))
 }
 
+type providerShared struct {
+	memberGroups map[string]map[string][]string
+	groupKept    map[string]map[string][]string
+	listedNames  func() map[string]provider.NameCount
+	ultraModels  func() map[string]bool
+	disabled     func(string, string) string
+}
+
+func byProviderModels(all map[string][]string) map[string]map[string][]string {
+	if len(all) == 0 {
+		return nil
+	}
+	out := map[string]map[string][]string{}
+	for id, gs := range all {
+		pid, m, ok := strings.Cut(id, "/")
+		if !ok || pid == "" || m == "" {
+			continue
+		}
+		by := out[pid]
+		if by == nil {
+			by = map[string][]string{}
+			out[pid] = by
+		}
+		by[m] = gs
+	}
+	return out
+}
+
 // providerInfoWith is providerInfo with the Claude Desktop numbers read
 // once for the whole list (desktopNumbers), and the provider's models
 // given: the vendor's list read once for the picks, what is exposed and
 // the newest of each family, as each read builds it whole.
 func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUse, desktop map[string]string) providerJSON {
+	return providerInfoShared(p, ls, agents, desktop, nil)
+}
+
+func providerInfoShared(p provider.Provider, ls provider.Listing, agents []agentUse, desktop map[string]string, sh *providerShared) providerJSON {
 	avail := ls.Available
 	out := providerJSON{
 		ID: p.ID, Name: p.Name, Icon: p.Icon, IconFrom: p.IconFrom, Preset: p.Preset, Host: p.Host(),
@@ -1432,20 +1464,25 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 	if !out.Key.Set && p.Ready() {
 		out.Key.Optional = true
 	}
-	for id, gs := range provider.MemberGroups() {
-		if m, ok := strings.CutPrefix(id, p.ID+"/"); ok {
-			if out.Groups == nil {
-				out.Groups = map[string][]string{}
+	if sh != nil {
+		out.Groups = sh.memberGroups[p.ID]
+		out.KeptBy = sh.groupKept[p.ID]
+	} else {
+		for id, gs := range provider.MemberGroups() {
+			if m, ok := strings.CutPrefix(id, p.ID+"/"); ok {
+				if out.Groups == nil {
+					out.Groups = map[string][]string{}
+				}
+				out.Groups[m] = gs
 			}
-			out.Groups[m] = gs
 		}
-	}
-	for id, gs := range provider.GroupKept() {
-		if m, ok := strings.CutPrefix(id, p.ID+"/"); ok {
-			if out.KeptBy == nil {
-				out.KeptBy = map[string][]string{}
+		for id, gs := range provider.GroupKept() {
+			if m, ok := strings.CutPrefix(id, p.ID+"/"); ok {
+				if out.KeptBy == nil {
+					out.KeptBy = map[string][]string{}
+				}
+				out.KeptBy[m] = gs
 			}
-			out.KeptBy[m] = gs
 		}
 	}
 	if a := p.Account; a != nil {
@@ -1502,10 +1539,19 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 	set := held
 	noAPI := p.NoAPI()
 	ultraModels := sync.OnceValue(provider.UltraModels)
+	if sh != nil && sh.ultraModels != nil {
+		ultraModels = sh.ultraModels
+	}
 	// the provider's catalogs worked out once, and each model priced once
 	// for its list price and whether it is free
 	pricer := p.Pricer()
-	disabled := provider.DisabledPattern()
+	disabled := provider.DisabledPattern
+	var disabledFn func(string, string) string
+	if sh != nil && sh.disabled != nil {
+		disabledFn = sh.disabled
+	} else {
+		disabledFn = disabled()
+	}
 	// each model's provider/model ref, made once: the settings' maps and
 	// every agent's hidden list are looked up by it
 	var refs []string
@@ -1527,6 +1573,9 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 	}
 	// the names the agents' lists show, counted once for the list (Twin)
 	listedNames := sync.OnceValue(func() map[string]provider.NameCount { return provider.NamesListed("") })
+	if sh != nil && sh.listedNames != nil {
+		listedNames = sh.listedNames
+	}
 	named := func(m catalog.Model, on bool) modelJSON {
 		ref := p.ID + "/" + m.ID
 		refs = append(refs, ref)
@@ -1627,7 +1676,7 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 			j.ListedOutput = 0
 		}
 		j.Desktop = desktop[ref]
-		j.Disabled = disabled(p.ID, m.ID)
+		j.Disabled = disabledFn(p.ID, m.ID)
 		if mp, ok := held.ModelPrices[ref]; ok {
 			if pr, bad := mp.Price(); bad == "" {
 				j.Price = &pr
@@ -1970,10 +2019,17 @@ func providersState() providersJSON {
 	s.Providers = make([]providerJSON, 0, len(all))
 	partners, presets := provider.Partners(), provider.Presets()
 	s.Presets = make([]presetJSON, 0, len(partners)+len(presets))
+	sh := &providerShared{
+		memberGroups: byProviderModels(provider.MemberGroups()),
+		groupKept:    byProviderModels(provider.GroupKept()),
+		listedNames:  sync.OnceValue(func() map[string]provider.NameCount { return provider.NamesListed("") }),
+		ultraModels:  sync.OnceValue(provider.UltraModels),
+		disabled:     provider.DisabledPattern(),
+	}
 	for _, p := range all {
 		// a preset is added once any provider is its, whatever its id
 		have[p.ID], have[p.Preset] = true, true
-		info := providerInfoWith(p, provider.KeptListing(p), uses, desktop)
+		info := providerInfoShared(p, provider.KeptListing(p), uses, desktop, sh)
 		if p.IsRemoteMagpie() {
 			if remoteMCP == nil {
 				remoteMCP = library.RemoteMCPOn()

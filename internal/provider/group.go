@@ -2610,17 +2610,21 @@ var memberGroupsBuilt atomic.Int64
 func memberGroupsIn(entries []Entry) map[string][]string {
 	memberGroupsBuilt.Add(1)
 	out := map[string][]string{}
-	for _, g := range groupsIn(entries) {
+	seen := map[[2]string]bool{}
+	for _, g := range sharedGroupsIn(entries) {
 		if g.Hidden {
 			continue
 		}
+		ref := GroupPrefix + g.ID
 		for _, id := range g.Members {
 			if strings.HasPrefix(id, GroupPrefix) {
 				continue
 			}
 			m, _ := memberEffortIn(entries, id)
-			if !slices.Contains(out[m], GroupPrefix+g.ID) {
-				out[m] = append(out[m], GroupPrefix+g.ID)
+			key := [2]string{m, ref}
+			if !seen[key] {
+				seen[key] = true
+				out[m] = append(out[m], ref)
 			}
 		}
 	}

@@ -95,7 +95,6 @@ func keptFile(s stateJSON) stateFile {
 // keepStateSummed is keepState given sum, encodedSum(keptFile(s)), found
 // while s was written (writeStateJSON).
 func keepStateSummed(s stateJSON, sum [32]byte) {
-	f := keptFile(s)
 	lastState.Lock()
 	defer lastState.Unlock()
 	if !lastState.read {
@@ -105,6 +104,7 @@ func keepStateSummed(s stateJSON, sum [32]byte) {
 	if sum == lastState.sum {
 		return
 	}
+	f := keptFile(s)
 	keptMarshaled.Add(1)
 	b, err := json.Marshal(f)
 	if err != nil {

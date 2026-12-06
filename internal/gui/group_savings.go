@@ -66,9 +66,15 @@ type dear struct {
 // members of a known price, by its price now, by the group's id.
 func dearMembers(now time.Time) map[string]dear {
 	set := settings.Shared()
+	find := provider.GroupFinder()
+	type pricedAt struct {
+		pr catalog.Price
+		ok bool
+	}
+	prices := map[[3]string]pricedAt{}
 	dearest := map[string]dear{}
 	for _, g := range provider.Groups() {
-		_, ms, ok := provider.FindGroup(g.Ref())
+		_, ms, ok := find(g.Ref())
 		if !ok {
 			continue
 		}
@@ -80,7 +86,13 @@ func dearMembers(now time.Time) map[string]dear {
 				continue
 			}
 			seen[key] = true
-			pr, ok := m.Provider.PriceAt(set, m.Model, now)
+			pk := [3]string{m.Provider.ID, m.Provider.Key, m.Model}
+			pm, cached := prices[pk]
+			if !cached {
+				pm.pr, pm.ok = m.Provider.PriceAt(set, m.Model, now)
+				prices[pk] = pm
+			}
+			pr, ok := pm.pr, pm.ok
 			if !ok || pr.Input == 0 && pr.Output == 0 {
 				continue // free, or no price: nothing to weigh
 			}

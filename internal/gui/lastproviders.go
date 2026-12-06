@@ -7,7 +7,7 @@ import (
 	"sync"
 
 	"github.com/yetone/magpie/internal/appdir"
-	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/steady"
 )
 
 // The last-known providers list (#1519, fatkun): the Providers page asked
@@ -89,12 +89,14 @@ func keepProvidersSummed(s providersJSON, sum [32]byte) {
 		return
 	}
 	lastProviders.kept, lastProviders.sum = b, sum
-	// only this user's to read: it names their accounts
-	if _, err := os.Stat(lastProvidersPath()); os.IsNotExist(err) {
-		os.MkdirAll(filepath.Dir(lastProvidersPath()), 0o700)
-		os.WriteFile(lastProvidersPath(), nil, 0o600)
+	// Written through steady rather than edit.WriteAtomic, as keepState is:
+	// nothing a request reads is built from this cache file, and
+	// edit.WriteAtomic's filememo.Forget dropped every held catalog and
+	// group list on each Providers poll.
+	p := lastProvidersPath()
+	if os.MkdirAll(filepath.Dir(p), 0o700) == nil {
+		_ = steady.WriteFile(p, b, 0o600)
 	}
-	_ = edit.WriteAtomic(lastProvidersPath(), b)
 }
 
 // lastKnownProviders is the last list built, by this run or the one

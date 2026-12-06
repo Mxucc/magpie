@@ -5330,7 +5330,7 @@ function filter(keep) {
   let source = pick.options;
   if (pick.modelPicker && pick.groupFilter === "favorites") source = source.filter((o) => isFavorite(o));
   else if (pick.modelPicker && pick.groupFilter !== "all") source = source.filter((o) => (o.group || o.home) === pick.groupFilter || o.reset);
-  const scored = source.map((o) => ({ o, i: pick.options.indexOf(o), s: score(q, o) })).filter((x) => x.s > 0);
+  const scored = source.map((o, i) => ({ o, i, s: score(q, o) })).filter((x) => x.s > 0);
   // with a query, best matches first; without, catalog order keeps the groups together
   // (and a model several providers serve, found by its name, fastest
   // first: modelSpeeds, axuhere on X)
@@ -5679,74 +5679,94 @@ function groupHead(o) {
 // offer, drawn again once picknotes.js is in
 const keptNotes = () => !pick.kept ? [] : window.pickNotes?.(pick.kept) || (import("./picknotes.js").then(() => pick && window.pickNotes && renderList(), () => {}), []);
 
+function movePick(i, scroll) {
+  if (!pick || pick.cursor === i) return;
+  const list = $("#list");
+  list.querySelector("li.sel")?.classList.remove("sel");
+  pick.cursor = i;
+  const row = list.querySelector(`li[data-i="${i}"]`);
+  row?.classList.add("sel");
+  if (scroll) row?.scrollIntoView({ block: "nearest" });
+}
+
 function renderList() {
   const list = $("#list");
   list.replaceChildren();
+  list.onscroll = null;
   if (!pick.items.length) { list.append(el("div", "none", t("No matches.")), ...keptNotes()); return; }
   const hasIcons = pick.items.some((o) => o.icon || o.effortOf);
-  const q = $("#q").value.trim();
-  let group = null;
-  pick.items.forEach((o, idx) => {
-    const head = o.group && groupHead(o);
-    if (!q && head && head.key !== group) list.append(head.li);
-    if (!q) group = head ? head.key : o.group ?? group;
-    if (o.fold) { list.append(foldRow(o, idx, hasIcons)); return; }
-    const li = el("li", (idx === pick.cursor ? "sel" : "") + (o.value === pick.field.value || pick.field.picked?.(o.value) ? " cur" : "") + (o.custom ? " custom" : "") + (o.reset ? " reset" : "") + (o.unserved ? " unserved" : ""));
-    if (o.unserved) li.setAttribute("aria-disabled", "true");
-    li.dataset.i = idx;
-    if (hasIcons) li.append(optionIcon(o));
-    const words = el("span", "option-words");
-    // a choice of magpie's own (Codex's sign-in) reads in the page's language
-    const own = ownWords(pick.field);
-    words.append(el("span", "v", own ? t(o.label || o.value) : o.label || o.value));
-    const tell = tellTag(o.tell);
-    if (tell) words.append(tell);
-    if (o.free || o.zero || (pick.modelPicker && o.value && namedFree(o.value, o.label))) words.append(freeBadge(o.free, o.zero));
-    const rate = rateTag(o.rate, o.rateWas);
-    if (rate) words.append(rate);
-    const ctx = contextTag(o.context, o.label);
-    if (ctx) words.append(ctx);
-    const speed = pick.modelPicker && speedTag(o);
-    if (speed) words.append(speed);
-    const mt = pick.modelPicker && modelTag(tagFor(o.ref, o.tag));
-    if (mt) words.append(mt);
-    const busy = pick.modelPicker && loadTag(...loadOf(o.ref, pick.agent?.id));
-    if (busy) words.append(busy);
-    // an Aside account's note: its e-mail (as is), then magpie's words
-    let note = o.note && o.note !== (o.label || o.value) ? (own ? t(o.note) : asideAccount(pick.agent, pick.field) ? o.note.split(" · ").map((w) => t(w)).join(" · ") : o.note) : "";
-    // which way the model goes, a tag the note's ellipsis can't cut (#726)
-    const path = pathTag(o);
-    if (path) { words.append(path); note = note.replace(/(^| · )via magpie$/, ""); }
-    if (q && o.group && !note) note = o.group;
-    if (o.whose && pick.groupFilter !== o.home && !note.split(" · ").includes(o.home)) note = note ? o.home + " · " + note : o.home;
-    // a note cut off by its ellipsis reads whole on hover (#907)
-    if (note) { const n = el("span", "n", note); n.title = note; words.append(n); }
-    li.append(words);
-    if (o.run) li.title = t(DISCONNECT_TIP, { agent: pick.agent.name });
-    if (pick.modelPicker && o.value && !o.custom && !o.run && !o.why) {
-      const star = el("button", "favorite" + (isFavorite(o) ? " on" : ""));
-      star.title = isFavorite(o) ? t("Remove from favorites") : t("Add to favorites");
-      star.setAttribute("aria-pressed", String(isFavorite(o)));
-      star.append(svg("m8 2 1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.4l-3.6 1.9.7-4.1-3-2.9 4.1-.6z", 14, 1.4));
-      star.onclick = (ev) => {
-        ev.stopPropagation();
-        const key = favoriteKey(o);
-        if (isFavorite(o)) { modelFavorites.delete(key); modelFavorites.delete(o.value); } else modelFavorites.add(key);
-        keep("modelFavorites", [...modelFavorites]);
-        filter();
-      };
-      li.append(star);
+  const q = $("#q").value.trim(), own = ownWords(pick.field), step = 200;
+  let group = null, at = 0, more = null;
+  const drawTo = (lim) => {
+    const end = Math.min(pick.items.length, lim), frag = document.createDocumentFragment();
+    for (; at < end; at++) {
+      const o = pick.items[at], idx = at, head = o.group && groupHead(o);
+      if (!q && head && head.key !== group) frag.append(head.li);
+      if (!q) group = head ? head.key : o.group ?? group;
+      if (o.fold) { frag.append(foldRow(o, idx, hasIcons)); continue; }
+      const li = el("li", (idx === pick.cursor ? "sel" : "") + (o.value === pick.field.value || pick.field.picked?.(o.value) ? " cur" : "") + (o.custom ? " custom" : "") + (o.reset ? " reset" : "") + (o.unserved ? " unserved" : ""));
+      if (o.unserved) li.setAttribute("aria-disabled", "true");
+      li.dataset.i = idx;
+      if (hasIcons) li.append(optionIcon(o));
+      const words = el("span", "option-words");
+      // a choice of magpie's own (Codex's sign-in) reads in the page's language
+      words.append(el("span", "v", own ? t(o.label || o.value) : o.label || o.value));
+      const tell = tellTag(o.tell);
+      if (tell) words.append(tell);
+      if (o.free || o.zero || (pick.modelPicker && o.value && namedFree(o.value, o.label))) words.append(freeBadge(o.free, o.zero));
+      const rate = rateTag(o.rate, o.rateWas);
+      if (rate) words.append(rate);
+      const ctx = contextTag(o.context, o.label);
+      if (ctx) words.append(ctx);
+      const speed = pick.modelPicker && speedTag(o);
+      if (speed) words.append(speed);
+      const mt = pick.modelPicker && modelTag(tagFor(o.ref, o.tag));
+      if (mt) words.append(mt);
+      const busy = pick.modelPicker && loadTag(...loadOf(o.ref, pick.agent?.id));
+      if (busy) words.append(busy);
+      // an Aside account's note: its e-mail (as is), then magpie's words
+      let note = o.note && o.note !== (o.label || o.value) ? (own ? t(o.note) : asideAccount(pick.agent, pick.field) ? o.note.split(" · ").map((w) => t(w)).join(" · ") : o.note) : "";
+      // which way the model goes, a tag the note's ellipsis can't cut (#726)
+      const path = pathTag(o);
+      if (path) { words.append(path); note = note.replace(/(^| · )via magpie$/, ""); }
+      if (q && o.group && !note) note = o.group;
+      if (o.whose && pick.groupFilter !== o.home && !note.split(" · ").includes(o.home)) note = note ? o.home + " · " + note : o.home;
+      // a note cut off by its ellipsis reads whole on hover (#907)
+      if (note) { const n = el("span", "n", note); n.title = note; words.append(n); }
+      li.append(words);
+      if (o.run) li.title = t(DISCONNECT_TIP, { agent: pick.agent.name });
+      if (pick.modelPicker && o.value && !o.custom && !o.run && !o.why) {
+        const star = el("button", "favorite" + (isFavorite(o) ? " on" : ""));
+        star.title = isFavorite(o) ? t("Remove from favorites") : t("Add to favorites");
+        star.setAttribute("aria-pressed", String(isFavorite(o)));
+        star.append(svg("m8 2 1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.4l-3.6 1.9.7-4.1-3-2.9 4.1-.6z", 14, 1.4));
+        star.onclick = (ev) => {
+          ev.stopPropagation();
+          const key = favoriteKey(o);
+          if (isFavorite(o)) { modelFavorites.delete(key); modelFavorites.delete(o.value); } else modelFavorites.add(key);
+          keep("modelFavorites", [...modelFavorites]);
+          filter();
+        };
+        li.append(star);
+      }
+      if (o.fastFor && o.ref && !o.run) li.append(fastToggle(o));
+      const ck = el("span", "check");
+      ck.append(svg(CHECK, 12, 1.8));
+      li.append(ck);
+      li.onmousemove = () => movePick(idx);
+      li.onclick = () => commit(o.value);
+      frag.append(li);
     }
-    if (o.fastFor && o.ref && !o.run) li.append(fastToggle(o));
-    const ck = el("span", "check");
-    ck.append(svg(CHECK, 12, 1.8));
-    li.append(ck);
-    li.onmousemove = () => { if (pick.cursor !== idx) { pick.cursor = idx; renderList(); } };
-    li.onclick = () => commit(o.value);
-    list.append(li);
-  });
+    more ? more.before(frag) : list.append(frag);
+    pick.shown = at;
+    if (at >= pick.items.length && more) { more.remove(); more = null; list.onscroll = null; }
+  };
+  pick.grow = drawTo;
+  if (pick.items.length > step) { more = el("li", ""); more.hidden = true; list.append(more); }
+  drawTo(Math.max(step, pick.cursor + 40));
   list.append(...keptNotes());
   if (pick.field.foot) list.append(el("li", "menu-foot", t(pick.field.foot)));
+  if (more) list.onscroll = () => { if (pick && pick.shown < pick.items.length && list.scrollTop + list.clientHeight + 240 >= list.scrollHeight) drawTo(pick.shown + step); };
   list.querySelector(`li[data-i="${pick.cursor}"]`)?.scrollIntoView({ block: "nearest" });
 }
 
@@ -5837,7 +5857,7 @@ function foldRow(o, idx, hasIcons) {
   chev.append(svg("m6 4 4 4-4 4", 12, 1.6));
   li.append(chev);
   li.title = t(o.open ? "Fold them away again" : "The same models as {agent}'s own, through magpie: click to show them", { agent: pick.agent.name });
-  li.onmousemove = () => { if (pick.cursor !== idx) { pick.cursor = idx; renderList(); } };
+  li.onmousemove = () => movePick(idx);
   // the filter keeps the keys: the picker stays open, and the arrows,
   // Enter and Esc go on working
   li.onmousedown = (ev) => ev.preventDefault();
@@ -5847,8 +5867,9 @@ function foldRow(o, idx, hasIcons) {
 
 function move(d) {
   if (!pick || !pick.items.length) return;
-  pick.cursor = (pick.cursor + d + pick.items.length) % pick.items.length;
-  renderList();
+  const to = (pick.cursor + d + pick.items.length) % pick.items.length;
+  if (to >= (pick.shown || 0)) pick.grow?.(to + 40);
+  movePick(to, true);
 }
 
 async function commit(value) {
@@ -6004,7 +6025,7 @@ async function setPick(agent, field, value, opt) {
 // popGhost leaves a likeness of the picker where it was, to fade and sink
 // away while the real one is already put back for its next opening.
 function popGhost(pop) {
-  if (pop.hidden || calm()) return;
+  if (pop.hidden || calm() || (pick?.shown > 120)) return;
   const g = pop.cloneNode(true);
   g.removeAttribute("id");
   g.querySelectorAll("[id]").forEach((e) => e.removeAttribute("id"));
@@ -6587,7 +6608,7 @@ function findProviders() {
   for (const row of view.querySelectorAll(PV_ROWS)) {
     const p = byId.get(row.dataset.id);
     row.querySelector(".pv-hits")?.remove();
-    const own = p ? providerText(p, row) : "", rest = words.filter((w) => !own.includes(w));
+    const own = words.length && p ? (row._pvText ??= providerText(p, row)) : "", rest = words.filter((w) => !own.includes(w));
     const hits = rest.length ? (p?.models || []).filter((m) => m.on && rest.every((w) => (pvSq(m.id) + "|" + pvSq(m.name)).includes(pvSq(w)))).map((m) => m.id) : [];
     const hit = !p || !rest.length || hits.length;
     if (hits.length) row.querySelector(".who").append(el("div", "sub pv-hits", t("Serves {models}", { models: hits.join(", ") })));

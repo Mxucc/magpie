@@ -1626,10 +1626,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			}
 			return
 		}
-		s := state()
-		if sum, ok := writeStateJSON(rw, s); ok {
-			keepStateSummed(s, sum)
-		}
+		writeAndKeepState(rw, state())
 	})
 	mux.HandleFunc("POST /api/set", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct{ Agent, Field, Value string }
@@ -1668,7 +1665,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			s.Notice = a.Notice()
 		}
 		withLinked(&s, linked)
-		writeJSON(rw, s)
+		writeAndKeepState(rw, s)
 	})
 	// reapply sets again what magpie set on an agent something else
 	// rewrote; keep takes the agent as it is now
@@ -1690,7 +1687,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	// the answers kept a while because asking was slow forgotten (#844)
 	mux.HandleFunc("POST /api/agents/rescan", func(rw http.ResponseWriter, r *http.Request) {
 		agent.Rescan()
-		writeJSON(rw, state())
+		writeAndKeepState(rw, state())
 	})
 	mux.HandleFunc("GET /api/agents/cli", func(rw http.ResponseWriter, r *http.Request) {
 		clis, pending := agent.CLIs(3 * time.Second)
@@ -1726,7 +1723,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		writeJSON(rw, state())
+		writeAndKeepState(rw, state())
 	})
 	// updates one the way it was installed; what it is afterwards comes
 	// back with an error too
@@ -1796,7 +1793,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		writeJSON(rw, state())
+		writeAndKeepState(rw, state())
 	})
 	// its Code tab's Claude Code on a folder of its own, or back on
 	// ~/.claude (#6459): the app made again with the folder or without
@@ -1811,7 +1808,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		writeJSON(rw, state())
+		writeAndKeepState(rw, state())
 	})
 	// an agent's own telemetry off, or back (agent/telemetry.go)
 	mux.HandleFunc("POST /api/agents/telemetry/{id}", func(rw http.ResponseWriter, r *http.Request) {
@@ -1829,7 +1826,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		writeJSON(rw, state())
+		writeAndKeepState(rw, state())
 	})
 	mux.HandleFunc("POST /api/agents/restart/{id}", func(rw http.ResponseWriter, r *http.Request) {
 		a, err := agent.Find(r.PathValue("id"))
@@ -1843,7 +1840,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		writeJSON(rw, state())
+		writeAndKeepState(rw, state())
 	})
 	// its app signed in to another of the accounts it has been, or one of
 	// them forgotten (provider.SwitchAppSignIn: WorkBuddy's own sign-in)
@@ -1867,7 +1864,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		writeJSON(rw, state())
+		writeAndKeepState(rw, state())
 	})
 	// what disconnecting an agent changes in its files, line by line, for
 	// the dialog asking it (agent.DisconnectPreview); its files when the
@@ -1931,7 +1928,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		writeJSON(rw, state())
+		writeAndKeepState(rw, state())
 	})
 	mux.HandleFunc("POST /api/agents/{action}/{id}", func(rw http.ResponseWriter, r *http.Request) {
 		a, err := agent.Find(r.PathValue("id"))
@@ -1972,7 +1969,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		withLinked(&s, linked)
 		s.Connected = how
-		writeJSON(rw, s)
+		writeAndKeepState(rw, s)
 	})
 	mux.HandleFunc("POST /api/profile/{action}", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct{ Name, To string }
@@ -2009,7 +2006,8 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		s := state()
+		s := shareOptions(state())
+		keepState(s)
 		writeJSON(rw, struct {
 			stateJSON
 			Changed int `json:"changed"`
@@ -2025,7 +2023,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		provider.RefreshLists(ctx)
-		writeJSON(rw, state())
+		writeAndKeepState(rw, state())
 	})
 	providerRoutes(mux, w)
 	providerGroupRoutes(mux)
@@ -3934,7 +3932,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		writeJSON(rw, state())
+		writeAndKeepState(rw, state())
 	})
 	mux.HandleFunc("POST /api/window/{action}", func(rw http.ResponseWriter, r *http.Request) {
 		switch r.PathValue("action") {
@@ -4020,7 +4018,7 @@ func held(h http.Handler) http.Handler {
 			// and the files read, not looked at again for each look-up
 			defer filememo.Hold()()
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/sessions") || strings.HasPrefix(r.URL.Path, "/api/usage") {
+		if readsUsageHistory(r.URL.Path) {
 			// a page waits on the session files: the warm-up reading
 			// them reads at full speed meanwhile
 			defer sessions.Ask()()
@@ -4057,6 +4055,28 @@ func held(h http.Handler) http.Handler {
 		}
 		h.ServeHTTP(rw, r)
 	})
+}
+
+// readsUsageHistory reports whether path reads the session files or the
+// usage ledger, rather than waiting on vendor quota endpoints or reading
+// atomic counters: /api/usage/quotas can wait up to 12s on vendor HTTP,
+// and holding tightenGC across it throttled every other request's Ps and
+// GOGC meanwhile.
+func readsUsageHistory(path string) bool {
+	if strings.HasPrefix(path, "/api/sessions") {
+		return true
+	}
+	switch path {
+	case "/api/usage", "/api/usage/requests", "/api/usage/requests.csv", "/api/usage/requests/export", "/api/usage/requests/content", "/api/usage/mcp", "/api/usage/heatmap", "/api/usage/groups":
+		return true
+	}
+	return false
+}
+
+func writeAndKeepState(rw http.ResponseWriter, s stateJSON) {
+	if sum, ok := writeStateJSON(rw, s); ok {
+		keepStateSummed(s, sum)
+	}
 }
 
 // stateSettings is s without the credentials Settings' own read keeps on

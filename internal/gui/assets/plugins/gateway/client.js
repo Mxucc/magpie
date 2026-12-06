@@ -782,7 +782,13 @@ async function setAgentsOff(ids, off) {
 let modelsFolded = false;
 try { modelsFolded = localStorage.getItem("magpie.gwModelsFolded") === "1"; } catch {}
 
+const GW_MODEL_PAGE = 120;
+let gwShownCap = GW_MODEL_PAGE, gwShownQuery = "", gwMoreIO = null;
+const gwModelHay = new WeakMap();
+
 function renderGatewayModels() {
+  gwMoreIO?.disconnect();
+  gwMoreIO = null;
   const list = $("#gwModels");
   list.replaceChildren();
   const all = gatewayModels();
@@ -804,9 +810,18 @@ function renderGatewayModels() {
   }
   q.hidden = all.length < 5 || list.hidden;
   q.title = t("Words match a model's id, name, provider or a group's models");
-  const words = modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const models = q.hidden ? all : all.filter((m) => {
-    const hay = `${m.id} ${m.name || ""} ${m.provider.name} ${(m.members || []).join(" ")}`.toLowerCase();
+  const trimmed = modelQuery.trim();
+  if (trimmed !== gwShownQuery) {
+    gwShownQuery = trimmed;
+    gwShownCap = GW_MODEL_PAGE;
+  }
+  const words = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+  const models = q.hidden || !words.length ? all : all.filter((m) => {
+    let hay = gwModelHay.get(m);
+    if (hay === undefined) {
+      hay = `${m.id} ${m.name || ""} ${m.provider.name} ${(m.members || []).join(" ")}`.toLowerCase();
+      gwModelHay.set(m, hay);
+    }
     return words.every((w) => hay.includes(w));
   });
   $("#copyModels").hidden = !models.length || list.hidden;
@@ -818,7 +833,9 @@ function renderGatewayModels() {
   const keeps = agentsOff?.keep || {};
   const own = models.filter((m) => !m.group);
   const canOff = (ms) => ms.filter((m) => !offs.has(m.id) && !keeps[m.id]).map((m) => m.id);
-  const inGroups = canOff(all.filter((m) => !m.group && all.some((g) => g.group && g.members.includes(m.id))));
+  const grouped = new Set();
+  for (const g of all) if (g.group) for (const id of g.members || []) grouped.add(id);
+  const inGroups = canOff(all.filter((m) => !m.group && grouped.has(m.id)));
   const shownOff = canOff(own), shownOn = own.filter((m) => offs.has(m.id)).map((m) => m.id);
   const fa = $("#agentsFor");
   fa.hidden = !agentsOff || !own.length || list.hidden;
@@ -835,12 +852,13 @@ function renderGatewayModels() {
     return;
   }
   if (!models.length) {
-    list.append(el("div", "none", t("No models match “{q}”", { q: modelQuery.trim() })));
+    list.append(el("div", "none", t("No models match “{q}”", { q: trimmed })));
     return;
   }
-  for (const m of models) {
+  const pickedId = FLAVORS[flavor]?.decide ? decideModel : exampleModel;
+  const makeRow = (m) => {
     const off = !m.group && offs.has(m.id);
-    const row = el("div", "row model" + (m.id === (FLAVORS[flavor]?.decide ? decideModel : exampleModel) ? " selected" : "") + (off ? " agents-off" : ""));
+    const row = el("div", "row model" + (m.id === pickedId ? " selected" : "") + (off ? " agents-off" : ""));
     const who = el("div", "who");
     const name = el("div", "name", m.id);
     if (namedFree(m.id, m.name)) name.append(freeBadge(false));
@@ -866,7 +884,28 @@ function renderGatewayModels() {
       if (so !== !!FLAVORS[flavor]?.decide) { flavor = so ? "systemone" : "openai"; localStorage.setItem("magpie.flavor", flavor); }
       useExampleModel(m.id, so);
     };
-    list.append(row);
+    return row;
+  };
+  const end = list.hidden ? 0 : Math.min(models.length, gwShownCap);
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < end; i++) frag.append(makeRow(models[i]));
+  list.append(frag);
+  if (!list.hidden && end < models.length && typeof IntersectionObserver !== "undefined") {
+    const more = el("div", "gw-more");
+    more.setAttribute("aria-hidden", "true");
+    more.style.height = "1px";
+    list.append(more);
+    let at = end;
+    gwMoreIO = new IntersectionObserver((es) => {
+      if (!es.some((e) => e.isIntersecting) || !more.isConnected) return;
+      const nextEnd = Math.min(models.length, at + GW_MODEL_PAGE);
+      gwShownCap = Math.max(gwShownCap, nextEnd);
+      const nextFrag = document.createDocumentFragment();
+      for (; at < nextEnd; at++) nextFrag.append(makeRow(models[at]));
+      more.before(nextFrag);
+      if (at >= models.length) { gwMoreIO?.disconnect(); gwMoreIO = null; more.remove(); }
+    }, { root: $("#view-gateway"), rootMargin: "600px" });
+    gwMoreIO.observe(more);
   }
 }
 

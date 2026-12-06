@@ -8104,15 +8104,40 @@ function routingPage(part) {
   // MiniMax Code account with no credits batch live, CryptoSarom on X) is
   // one of them all the same, its balance added up with theirs; keys with
   // balances alone have no bar
-  function memberCards(i) {
-    const read = (q) => q.error || q.windows?.length;
-    const of = (list) => list.some(read) ? list.filter((q) => read(q) || q.balance) : [];
-    if (!i.cards) return { key: i.provider, subs: of(quotas.filter((q) => !q.from && q.provider === i.provider)) };
-    for (let k = i.cards; k.length > i.provider.length && k.includes("/"); k = k.slice(0, k.lastIndexOf("/"))) {
-      const subs = of(quotas.filter((q) => q.from && q.provider === k));
-      if (subs.length) return { key: k, subs };
+  let quotaCardsIx = null;
+  function quotaCardsOf() {
+    if (!quotaCardsIx || quotaCardsIx.groups !== groups || quotaCardsIx.quotas !== quotas) {
+      const local = new Map(), remote = new Map();
+      if (Array.isArray(quotas)) {
+        for (const q of quotas) {
+          const m = q.from ? remote : local;
+          let xs = m.get(q.provider);
+          if (!xs) { xs = []; m.set(q.provider, xs); }
+          xs.push(q);
+        }
+      }
+      quotaCardsIx = { groups, quotas, local, remote, cards: new Map(), byKey: null };
     }
-    return { key: i.cards, subs: [] };
+    return quotaCardsIx;
+  }
+  function memberCards(i) {
+    const ix = quotaCardsOf();
+    const ck = i.cards ? "r:" + i.provider + "\0" + i.cards : "l:" + i.provider;
+    const hit = ix.cards.get(ck);
+    if (hit) return hit;
+    const read = (q) => q.error || q.windows?.length;
+    const of = (list) => list && list.some(read) ? list.filter((q) => read(q) || q.balance) : [];
+    let out;
+    if (!i.cards) out = { key: i.provider, subs: of(ix.local.get(i.provider)) };
+    else {
+      for (let k = i.cards; k.length > i.provider.length && k.includes("/"); k = k.slice(0, k.lastIndexOf("/"))) {
+        const subs = of(ix.remote.get(k));
+        if (subs.length) { out = { key: k, subs }; break; }
+      }
+      out ||= { key: i.cards, subs: [] };
+    }
+    ix.cards.set(ck, out);
+    return out;
   }
   // windowHours: how long a window runs, from its name ("5 hours", "7
   // days · Opus", "Weekly", "Month"); Infinity when it doesn't say (a
@@ -8348,8 +8373,31 @@ function routingPage(part) {
   // one counts: what is left is theirs as much as its own
   function sharedWith(g, keys) {
     if (!keys.length) return 0;
-    return (groups?.groups || []).filter((x) => x.id !== g.id && !x.hidden && !x.decides
-      && (x.memberInfo || []).some((i) => !i.group && !i.providerOff && i.provider && keys.includes(memberCards(i).key))).length;
+    const ix = quotaCardsOf();
+    if (!ix.byKey) {
+      const byKey = new Map();
+      for (const x of groups?.groups || []) {
+        if (x.hidden || x.decides) continue;
+        for (const i of x.memberInfo || []) {
+          if (i.group || i.providerOff || !i.provider) continue;
+          const k = memberCards(i).key;
+          let set = byKey.get(k);
+          if (!set) { set = new Set(); byKey.set(k, set); }
+          set.add(x.id);
+        }
+      }
+      ix.byKey = byKey;
+    }
+    if (keys.length === 1) {
+      const set = ix.byKey.get(keys[0]);
+      return set ? set.size - (set.has(g.id) ? 1 : 0) : 0;
+    }
+    const others = new Set();
+    for (const k of keys) {
+      const set = ix.byKey.get(k);
+      if (set) for (const id of set) if (id !== g.id) others.add(id);
+    }
+    return others.size;
   }
   // tokenTip: the row's tooltip. What is left comes first and alone:
   // plan accounts only, for each provider its window, the figure, n of
@@ -8584,7 +8632,11 @@ function routingPage(part) {
     };
     return b;
   }
+  const GROUP_PAGE = 80;
+  let gShownCap = GROUP_PAGE, gShownQuery = "", gMoreIO = null;
   function drawGroups(filterOnly = false) {
+    gMoreIO?.disconnect();
+    gMoreIO = null;
     // Only input uses this path. Data, language, settings and quota redraws
     // replace the row cache, so its event handlers always use current data.
     filterOnly = filterOnly && groupRowsFor === groups && groupRowsLocale === locale;
@@ -8593,6 +8645,11 @@ function routingPage(part) {
       groupRowsFor = groups;
       groupRowsLocale = locale;
       groupImportRow = null;
+    }
+    const qVal = gQ.value.trim();
+    if (qVal !== gShownQuery) {
+      gShownQuery = qVal;
+      gShownCap = GROUP_PAGE;
     }
     if (!filterOnly) { groupsQuotas = typeof quotas === "undefined" ? undefined : quotas; queueMicrotask(askUpdates); queueMicrotask(askSavings); queueMicrotask(askTokens); }
     // the ones switched off are listed after the ones on, each part in the
@@ -8693,7 +8750,18 @@ function routingPage(part) {
     };
     if (gEdit && !gEdit.id) rows.push(rowFor("", () => groupEditor(null)));
     // Smart edit's box stands in the row of the group it changes
-    for (const g of shown) rows.push(!gSel && gSmart?.of?.id === g.id ? smartBox() : rowFor(g.id, () => rowOrFlag(g, () => gSel ? pickedRow(g) : gEdit?.id === g.id ? groupEditor(g) : groupRow(g))));
+    const pinIdx = shown.findIndex((g) => gEdit?.id === g.id || gSmart?.of?.id === g.id || gSaved === g.id);
+    if (pinIdx >= gShownCap) gShownCap = pinIdx + GROUP_PAGE;
+    const rowOfGroup = (g) => !gSel && gSmart?.of?.id === g.id ? smartBox() : rowFor(g.id, () => rowOrFlag(g, () => gSel ? pickedRow(g) : gEdit?.id === g.id ? groupEditor(g) : groupRow(g)));
+    const end = Math.min(shown.length, gShownCap);
+    for (let i = 0; i < end; i++) rows.push(rowOfGroup(shown[i]));
+    let more = null;
+    if (end < shown.length) {
+      more = el("div", "rt-gmore");
+      more.setAttribute("aria-hidden", "true");
+      more.style.height = "1px";
+      rows.push(more);
+    }
     if (!rows.length && all.length) rows.push(el("div", "none rt-gnone", t("No group or model matches “{q}”", { q: gQ.value.trim() })));
     if (!rows.length) rows.push(el("div", "none rt-gnone", groups.found === false
       ? t("No group yet. New group makes one of any models you like.")
@@ -8721,12 +8789,31 @@ function routingPage(part) {
     }
     // the import box's text stays in the page as the list is drawn again
     const plans = gHead.querySelector(".rt-gplans");
-    if (plans) plans.hidden = !rows.some((r) => r.querySelector?.(".rt-gquota"));
+    if (plans) {
+      plans.hidden = !rows.some((r) => r.querySelector?.(".rt-gquota"))
+        && !(end < shown.length && Array.isArray(quotas) && quotas.length > 0 && shown.slice(end).some((g) => !g.decides && (g.memberInfo || []).some((i) => !i.group && !i.providerOff && i.provider && memberCards(i).subs.length > 0)));
+    }
     gList.classList.toggle("rt-noplans", gPlansHid);
-    const was = filterOnly ? null : slotsOf();
+    const skipMorph = filterOnly || (shown.length > GROUP_PAGE && !gMorph && !gSaved && !gEdit && !gSmart && !gList.querySelector(".rt-gedit"));
+    const was = skipMorph ? null : slotsOf();
     replaceKeeping(gList, rows);
     logoCell();
-    if (!filterOnly) { morphSlots(was); renderPools(); }
+    if (!filterOnly) { if (was) morphSlots(was); renderPools(); }
+    if (more && typeof IntersectionObserver !== "undefined") {
+      let at = end;
+      gMoreIO = new IntersectionObserver((es) => {
+        if (!es.some((e) => e.isIntersecting) || !more.isConnected) return;
+        const nextEnd = Math.min(shown.length, at + GROUP_PAGE);
+        gShownCap = Math.max(gShownCap, nextEnd);
+        const frag = document.createDocumentFragment();
+        for (; at < nextEnd; at++) frag.append(rowOfGroup(shown[at]));
+        more.before(frag);
+        if (at >= shown.length) { gMoreIO?.disconnect(); gMoreIO = null; more.remove(); }
+        logoCell();
+        if (plans && plans.hidden && gList.querySelector(".rt-gquota")) plans.hidden = false;
+      }, { root: gView(), rootMargin: "600px" });
+      gMoreIO.observe(more);
+    }
   }
   // logoCell: the rows' logo cell as wide as the widest stack in the list,
   // not the widest there could be: one logo a row leaves no blank before
@@ -12041,12 +12128,27 @@ function routingPage(part) {
     // the picker stays open for as many models as are wanted, each ticked
     // once in, and says which other groups a model is in already (PAMI on
     // Discord: a group was made one model at a time, blind)
-    const inGroups = (id) => groups.groups.filter((x) => !x.hidden && x.id !== g?.id && x.members.some((m) => m === id || splitMember(m)[0] === id)).map((x) => x.name);
-    const noted = (note, id) => {
-      const gs = inGroups(id);
-      return gs.length ? [note, t("in {groups}", { groups: gs.join(", ") })].filter(Boolean).join(" · ") : note;
-    };
     addBtn.onclick = (ev) => {
+      const byMember = new Map();
+      const addGroupName = (k, name) => {
+        let xs = byMember.get(k);
+        if (!xs) { xs = []; byMember.set(k, xs); }
+        else if (xs[xs.length - 1] === name) return;
+        xs.push(name);
+      };
+      for (const x of groups.groups) {
+        if (x.hidden || x.id === g?.id) continue;
+        const seen = new Set();
+        for (const m of x.members) {
+          if (!seen.has(m)) { seen.add(m); addGroupName(m, x.name); }
+          const base = splitMember(m)[0];
+          if (base !== m && !seen.has(base)) { seen.add(base); addGroupName(base, x.name); }
+        }
+      }
+      const noted = (note, id) => {
+        const gs = byMember.get(id);
+        return gs?.length ? [note, t("in {groups}", { groups: gs.join(", ") })].filter(Boolean).join(" · ") : note;
+      };
       // a group in it may be any other, but never one it is in already:
       // that would put it in itself
       // a group is of decision models only, or of models that hold

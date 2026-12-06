@@ -328,6 +328,10 @@ func cacheNotCounted(u gateway.RouteUsage) bool {
 // publicRefs is provider.PublicRef, each ref looked up once: a page of
 // routes names a few models many times over.
 func publicRefs() func(string) string {
+	pub := provider.PublicRefs()
+	if pub == nil {
+		return func(ref string) string { return ref }
+	}
 	seen := map[string]string{}
 	return func(ref string) string {
 		if ref == "" {
@@ -335,7 +339,7 @@ func publicRefs() func(string) string {
 		}
 		out, ok := seen[ref]
 		if !ok {
-			out = provider.PublicRef(ref)
+			out = pub(ref)
 			seen[ref] = out
 		}
 		return out

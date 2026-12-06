@@ -225,7 +225,14 @@ func settingOf(s *agentplug.Setting) *settingJSON {
 // (Codex's group/<id>, another agent's magpie/group/<id>).
 func unservedIn(opts []agent.Option, first bool, unserved func() []provider.UnservedGroup) []unservedJSON {
 	prefix, ok, groups := "", false, false
+	var offered map[string]bool
 	for _, o := range opts {
+		if o.Ref != "" {
+			if offered == nil {
+				offered = make(map[string]bool, len(opts))
+			}
+			offered[o.Ref] = true
+		}
 		if o.Ref == "" || !strings.HasSuffix(o.Value, o.Ref) {
 			continue
 		}
@@ -241,7 +248,7 @@ func unservedIn(opts []agent.Option, first bool, unserved func() []provider.Unse
 	}
 	var out []unservedJSON
 	for _, g := range unserved() {
-		if slices.ContainsFunc(opts, func(o agent.Option) bool { return o.Ref == g.Ref }) {
+		if offered[g.Ref] {
 			continue
 		}
 		// one the agent's lists offer and the field doesn't: an agent that
