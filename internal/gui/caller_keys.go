@@ -136,6 +136,11 @@ func callerKeyRoutes(mux *http.ServeMux) {
 		for groupsEnd < len(out) && out[groupsEnd].Group {
 			groupsEnd++
 		}
+		seenID := map[string]bool{}
+		for _, m := range out {
+			seenID[strings.ToLower(m.ID)] = true
+		}
+		var decideGroups []keyModelJSON
 		for _, g := range provider.Groups() {
 			if g.Hidden || g.Disabled || !g.Decides() {
 				continue
@@ -144,11 +149,35 @@ func callerKeyRoutes(mux *http.ServeMux) {
 				continue
 			}
 			id := provider.GroupPrefix + g.ID
-			if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {
+			low := strings.ToLower(id)
+			if seenID[low] {
 				continue
 			}
-			out = slices.Insert(out, groupsEnd, keyModelJSON{ID: id, Name: cmp.Or(g.Name, g.ID), Group: true, Decides: true})
-			groupsEnd++
+			seenID[low] = true
+			decideGroups = append(decideGroups, keyModelJSON{ID: id, Name: cmp.Or(g.Name, g.ID), Group: true, Decides: true})
+		}
+		if len(decideGroups) > 0 {
+			out = slices.Insert(out, groupsEnd, decideGroups...)
+			groupsEnd += len(decideGroups)
+		}
+		extraByProvider := map[string][]keyModelJSON{}
+		var extraTail []keyModelJSON
+		haveProvider := map[string]bool{}
+		for _, m := range out[groupsEnd:] {
+			haveProvider[m.Provider] = true
+		}
+		addExtra := func(m keyModelJSON) {
+			low := strings.ToLower(m.ID)
+			if seenID[low] {
+				return
+			}
+			seenID[low] = true
+			if haveProvider[m.Provider] {
+				extraByProvider[m.Provider] = append(extraByProvider[m.Provider], m)
+			} else {
+				haveProvider[m.Provider] = true
+				extraTail = append(extraTail, m)
+			}
 		}
 		// the models a routing group listing alone keeps out of the lists,
 		// each after its provider's: a key not given the group is listed
@@ -157,19 +186,7 @@ func callerKeyRoutes(mux *http.ServeMux) {
 		// offered GPT-6-Luna alone)
 		for _, s := range provider.GroupStandIns() {
 			e := s.Entry
-			id := e.Provider.ID + "/" + e.Model
-			if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {
-				continue
-			}
-			m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID), Icon: e.Provider.Icon}
-			at := len(out)
-			for i := len(out) - 1; i >= 0; i-- {
-				if out[i].Provider == m.Provider {
-					at = i + 1
-					break
-				}
-			}
-			out = slices.Insert(out, at, m)
+			addExtra(keyModelJSON{ID: e.Provider.ID + "/" + e.Model, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID), Icon: e.Provider.Icon})
 		}
 		// the decision models the routing groups' pickers offer, each
 		// after its provider's chat models: the gateway holds a key to
@@ -178,24 +195,13 @@ func callerKeyRoutes(mux *http.ServeMux) {
 		// one but All models (Kautism on Discord: a key held to two
 		// groups, and Clef and Jev listed nowhere)
 		for _, e := range provider.OfferedDeciders(nil) {
-			id := e.Provider.ID + "/" + e.Model
-			if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {
-				continue
-			}
-			m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID), Icon: e.Provider.Icon, Decides: true}
-			at := len(out)
-			for i := len(out) - 1; i >= 0; i-- {
-				if out[i].Provider == m.Provider {
-					at = i + 1
-					break
-				}
-			}
-			out = slices.Insert(out, at, m)
+			addExtra(keyModelJSON{ID: e.Provider.ID + "/" + e.Model, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID), Icon: e.Provider.Icon, Decides: true})
 		}
 		// the image and video models, which Catalog leaves out as agents
 		// don't chat with them: /v1/images and /v1/videos hold a key to its
 		// models as chat does (keyHolds), so a key held to some models had
 		// no way to be let draw but All models (aipha2025 on X)
+		disabled := provider.DisabledPattern()
 		for _, p := range provider.All() {
 			if !p.On() {
 				continue
@@ -207,7 +213,6 @@ func callerKeyRoutes(mux *http.ServeMux) {
 			// is held to as well (#8073; modelAllowed): a model that is off
 			// is left out
 			if !p.DecideOnly() && !p.ServesNone() {
-				disabled := provider.DisabledPattern()
 				ms := p.AudioModels()
 				ms = append(ms, gateway.RetrievalModels(p, catalog.ServesEmbedding)...)
 				ms = append(ms, gateway.RetrievalModels(p, catalog.ServesRerank)...)
@@ -218,20 +223,27 @@ func callerKeyRoutes(mux *http.ServeMux) {
 				}
 			}
 			for _, e := range media {
-				id := p.ID + "/" + e.ID
-				if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {
-					continue
-				}
-				m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.ID), Provider: p.ID, ProviderName: cmp.Or(p.Name, p.ID)}
-				at := len(out)
-				for i := len(out) - 1; i >= 0; i-- {
-					if out[i].Provider == m.Provider {
-						at = i + 1
-						break
-					}
-				}
-				out = slices.Insert(out, at, m)
+				addExtra(keyModelJSON{ID: p.ID + "/" + e.ID, Name: cmp.Or(e.Name, e.ID), Provider: p.ID, ProviderName: cmp.Or(p.Name, p.ID)})
 			}
+		}
+		if len(extraByProvider) > 0 || len(extraTail) > 0 {
+			merged := make([]keyModelJSON, 0, len(out)+len(extraTail)+len(extraByProvider)*2)
+			merged = append(merged, out[:groupsEnd]...)
+			lastAt := map[string]int{}
+			for i := groupsEnd; i < len(out); i++ {
+				lastAt[out[i].Provider] = i
+			}
+			for i := groupsEnd; i < len(out); i++ {
+				merged = append(merged, out[i])
+				if lastAt[out[i].Provider] == i {
+					merged = append(merged, extraByProvider[out[i].Provider]...)
+				}
+			}
+			for _, m := range extraTail {
+				merged = append(merged, m)
+				merged = append(merged, extraByProvider[m.Provider]...)
+			}
+			out = merged
 		}
 		// a provider that serves no model now (a plugin still starting, a
 		// list not fetched yet) can still be allowed whole, <provider>/*,
@@ -419,7 +431,7 @@ func groupRefs(pid string) []access.GroupRef {
 	for _, g := range all {
 		byID[strings.ToLower(g.ID)] = g
 	}
-	find := provider.GroupFinder()
+	find := provider.SharedGroupFinder()
 	var reaches func(g provider.Group, seen map[string]bool) bool
 	reaches = func(g provider.Group, seen map[string]bool) bool {
 		if seen[strings.ToLower(g.ID)] {

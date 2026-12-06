@@ -192,6 +192,19 @@ func SetModelCompacts(providerID string, cs map[string]int) error {
 	if err != nil {
 		return err
 	}
+	if len(cs) == 0 {
+		prefix := p.ID + "/"
+		has := false
+		for k := range settings.Shared().ModelCompacts {
+			if strings.HasPrefix(k, prefix) {
+				has = true
+				break
+			}
+		}
+		if !has {
+			return nil
+		}
+	}
 	s := settings.Load()
 	for model, n := range cs {
 		if n < 0 {

@@ -56,8 +56,16 @@ func PrefillNewKeys(ctx context.Context, before map[string]map[string]bool, ids 
 		p Provider
 		k KeyAccount
 	}
+	var candidates []Provider
+	if len(ids) == 1 {
+		if p, err := Find(ids[0]); err == nil && p != nil {
+			candidates = []Provider{*p}
+		}
+	} else {
+		candidates = All()
+	}
 	var jobs []job
-	for _, p := range All() {
+	for _, p := range candidates {
 		if len(ids) > 0 && !slices.Contains(ids, p.ID) {
 			continue
 		}

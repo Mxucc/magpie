@@ -14,8 +14,9 @@ import (
 )
 
 type storedWrite struct {
-	path string
-	sum  [sha256.Size]byte
+	path   string
+	sum    [sha256.Size]byte
+	groups []Group
 }
 
 // ownWrite protects the write and its record so FollowEdits reads the file
@@ -25,15 +26,43 @@ var ownWrite struct {
 	last *storedWrite
 }
 
+// matchOwnWrite reports whether cur matches the last bytes magpie itself
+// wrote to path, returning the stored groups recorded with that write.
+func matchOwnWrite(path string, cur []byte) ([]Group, bool) {
+	ownWrite.Lock()
+	defer ownWrite.Unlock()
+	if ownWrite.last == nil || ownWrite.last.path != path || sha256.Sum256(cur) != ownWrite.last.sum {
+		return nil, false
+	}
+	return ownWrite.last.groups, true
+}
+
 // writeStored records the bytes passed to store's write. Reading the path
 // back here could instead identify another process's edit as our own.
 func writeStored(path string, b []byte) error {
+	return writeStoredGroups(path, b, nil, false)
+}
+
+func writeStoredGroups(path string, b []byte, groups []Group, knownDiff bool) error {
 	ownWrite.Lock()
 	defer ownWrite.Unlock()
-	if err := writePrivate(path, b); err != nil {
+	var err error
+	if knownDiff {
+		err = writePrivateKnownDiff(path, b)
+	} else {
+		err = writePrivate(path, b)
+	}
+	if err != nil {
 		return err
 	}
-	ownWrite.last = &storedWrite{path, sha256.Sum256(b)}
+	var kept []Group
+	if groups != nil {
+		kept = make([]Group, len(groups))
+		for i, g := range groups {
+			kept[i] = cloneGroup(g)
+		}
+	}
+	ownWrite.last = &storedWrite{path: path, sum: sha256.Sum256(b), groups: kept}
 	return nil
 }
 

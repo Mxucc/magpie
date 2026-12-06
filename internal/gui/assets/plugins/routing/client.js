@@ -7693,7 +7693,8 @@ function routingPage(part) {
         if (rr.bottom > vb.bottom || rr.top < vb.top) { readerScrolls(1000); row.scrollIntoView({ block: "nearest" }); }
       }
       if (ok) status(ok, "ok");
-      load(); // the gateway's model list, the agents' pickers
+      providersBehind = true;
+      syncAgentsState(); // the gateway's model list, the agents' pickers
     } catch (e) { status(e.message, "err"); }
   }
   // a member may be a model at an effort of its own, "provider/model:low" —

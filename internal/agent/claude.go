@@ -3205,20 +3205,69 @@ func claudeOwn(cur string, tier func(string) string, ms []catalog.Model) []Optio
 // names undated (models.dev lists claude-opus-4-5 and
 // claude-opus-4-5-20251101, the one model) as that one's Alias. Two dated
 // ids of one name are two models, and left as they are.
+func allASCIIDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// trimModelDate strips a trailing -YYYYMMDD or -YYYY-MM-DD date suffix
+// (matching reseat.go's dated regex) without running the regex engine.
+func trimModelDate(v string) (string, bool) {
+	n := len(v)
+	if n == 0 || v[n-1] < '0' || v[n-1] > '9' {
+		return v, false
+	}
+	if n >= 9 && v[n-9] == '-' && allASCIIDigits(v[n-8:]) {
+		return v[:n-9], true
+	}
+	if n >= 11 && v[n-11] == '-' && v[n-6] == '-' && v[n-3] == '-' &&
+		allASCIIDigits(v[n-10:n-6]) && allASCIIDigits(v[n-5:n-3]) && allASCIIDigits(v[n-2:]) {
+		return v[:n-11], true
+	}
+	return v, false
+}
+
+func containsFoldClaude(s string) bool {
+	for i := 0; i+6 <= len(s); i++ {
+		if (s[i]|0x20) == 'c' && (s[i+1]|0x20) == 'l' && (s[i+2]|0x20) == 'a' &&
+			(s[i+3]|0x20) == 'u' && (s[i+4]|0x20) == 'd' && (s[i+5]|0x20) == 'e' {
+			return true
+		}
+	}
+	return false
+}
+
 func claudeDated(opts []Option) []Option {
 	const mark = "[1m]"
 	bare := func(v string) string { return strings.TrimSuffix(v, mark) }
 	type key struct{ group, value string }
-	alias := map[key]int{}
+	var alias map[key]int
 	for i, o := range opts {
-		if !dated.MatchString(bare(o.Value)) {
-			alias[key{o.Group, bare(o.Value)}] = i
+		v := bare(o.Value)
+		if !containsFoldClaude(v) {
+			continue
 		}
+		if _, hasDate := trimModelDate(v); !hasDate {
+			if alias == nil {
+				alias = map[key]int{}
+			}
+			alias[key{o.Group, v}] = i
+		}
+	}
+	if len(alias) == 0 {
+		return opts
 	}
 	twins := map[key][]int{}
 	for i, o := range opts {
 		v := bare(o.Value)
-		if base := dated.ReplaceAllString(v, ""); base != v && claudeName(base) != "" {
+		if !containsFoldClaude(v) {
+			continue
+		}
+		if base, hasDate := trimModelDate(v); hasDate && claudeName(base) != "" {
 			if _, ok := alias[key{o.Group, base}]; ok {
 				twins[key{o.Group, base}] = append(twins[key{o.Group, base}], i)
 			}

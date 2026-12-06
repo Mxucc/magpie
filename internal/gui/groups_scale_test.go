@@ -1,14 +1,18 @@
 package gui
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -405,5 +409,176 @@ func BenchmarkAllPages411Providers2400Groups(b *testing.B) {
 				b.Fatalf("unserved=%d", len(ug))
 			}
 		}
+	})
+}
+
+func BenchmarkSave411Providers2400Groups(b *testing.B) {
+	home := b.TempDir()
+	b.Setenv("HOME", home)
+	b.Setenv("USERPROFILE", home)
+	cfgDir := filepath.Join(home, ".config")
+	b.Setenv("XDG_CONFIG_HOME", cfgDir)
+	b.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	b.Setenv("MAGPIE_NO_ACCOUNTS", "1")
+
+	prevChanged := catalog.Changed
+	catalog.Changed = agent.SyncCatalogSoon
+	b.Cleanup(func() {
+		agent.SyncCatalogSettled()
+		catalog.Changed = prevChanged
+		forgetLastProviders()
+	})
+
+	const nProviders = 411
+	const nModels = 15
+	const nGroups = 2400
+
+	models := make([]string, nModels)
+	for m := range nModels {
+		models[m] = fmt.Sprintf("gpt-5-%02d", m)
+	}
+	type rawFile struct {
+		Providers []provider.Provider `json:"providers"`
+		Groups    []provider.Group    `json:"groups"`
+	}
+	doc := rawFile{
+		Providers: make([]provider.Provider, 0, nProviders),
+		Groups:    make([]provider.Group, 0, nGroups),
+	}
+	for p := range nProviders {
+		doc.Providers = append(doc.Providers, provider.Provider{
+			ID:     fmt.Sprintf("prov-%03d", p),
+			Name:   fmt.Sprintf("Provider %03d", p),
+			Key:    "sk-test",
+			Chat:   "http://127.0.0.1:9/v1",
+			Models: models,
+			Off:    p >= 282,
+		})
+	}
+	for g := range nGroups {
+		var members []string
+		if g%5 == 0 {
+			members = append(members, fmt.Sprintf("prov-%03d/gpt-5-00", 282+(g%129)))
+		} else {
+			for k := range 6 {
+				pid := (g*7 + k) % 282
+				mid := (g + k) % nModels
+				members = append(members, fmt.Sprintf("prov-%03d/gpt-5-%02d", pid, mid))
+			}
+		}
+		doc.Groups = append(doc.Groups, provider.Group{
+			ID:      fmt.Sprintf("tier-%04d", g),
+			Name:    fmt.Sprintf("Tier %04d", g),
+			Members: members,
+			Routing: provider.Ordered,
+		})
+	}
+	if err := os.MkdirAll(filepath.Dir(provider.Path()), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(provider.Path(), raw, 0o600); err != nil {
+		b.Fatal(err)
+	}
+	provider.Changed()
+	srv := Handler(nil, nil)
+
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		payload, err := json.Marshal(body)
+		if err != nil {
+			b.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("POST %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+	getOK := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("GET %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+
+	// Warm steady state before benchmarking saves.
+	getOK("/api/state")
+	getOK("/api/providers")
+	getOK("/api/groups")
+	agent.SyncCatalogSettled()
+
+	b.Run("ProviderSavePOST", func(b *testing.B) {
+		for i := range b.N {
+			postJSON("/api/provider/save", map[string]any{
+				"id":        "prov-007",
+				"name":      fmt.Sprintf("Provider 007 (%d)", i),
+				"chat":      "http://127.0.0.1:9/v1",
+				"models":    models,
+				"contexts":  map[string]int{},
+				"outputs":   map[string]int{},
+				"compacts":  map[string]int{},
+				"priceRate": 1.0,
+			})
+		}
+		agent.SyncCatalogSettled()
+	})
+
+	b.Run("ProviderSaveAndState", func(b *testing.B) {
+		for i := range b.N {
+			postJSON("/api/provider/save", map[string]any{
+				"id":        "prov-007",
+				"name":      fmt.Sprintf("Provider 007 (%d)", i),
+				"chat":      "http://127.0.0.1:9/v1",
+				"models":    models,
+				"contexts":  map[string]int{},
+				"outputs":   map[string]int{},
+				"compacts":  map[string]int{},
+				"priceRate": 1.0,
+			})
+			getOK("/api/state")
+		}
+		agent.SyncCatalogSettled()
+	})
+
+	b.Run("GroupSavePOST", func(b *testing.B) {
+		for i := range b.N {
+			postJSON("/api/groups/save", map[string]any{
+				"id":      "tier-0042",
+				"from":    "tier-0042",
+				"name":    fmt.Sprintf("Tier 0042 (%d)", i),
+				"note":    fmt.Sprintf("rev %d", i),
+				"members": []string{"prov-001/gpt-5-01", "prov-002/gpt-5-02", "prov-003/gpt-5-03"},
+				"placed":  []string{"prov-001/gpt-5-01", "prov-002/gpt-5-02", "prov-003/gpt-5-03"},
+				"routing": provider.Ordered,
+			})
+		}
+		agent.SyncCatalogSettled()
+	})
+
+	b.Run("GroupSaveAndFollowup", func(b *testing.B) {
+		for i := range b.N {
+			postJSON("/api/groups/save", map[string]any{
+				"id":      "tier-0042",
+				"from":    "tier-0042",
+				"name":    fmt.Sprintf("Tier 0042 (%d)", i),
+				"note":    fmt.Sprintf("rev %d", i),
+				"members": []string{"prov-001/gpt-5-01", "prov-002/gpt-5-02", "prov-003/gpt-5-03"},
+				"placed":  []string{"prov-001/gpt-5-01", "prov-002/gpt-5-02", "prov-003/gpt-5-03"},
+				"routing": provider.Ordered,
+			})
+			getOK("/api/state")
+			getOK("/api/providers")
+			getOK("/api/groups")
+		}
+		agent.SyncCatalogSettled()
 	})
 }

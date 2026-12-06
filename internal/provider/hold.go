@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/plugin"
@@ -34,8 +35,11 @@ var held struct {
 	roots [2]rootStamp
 	// stamp is StampNow's files as a request holding the catalog last
 	// looked at them, at stampAt (stampNowFiles)
-	stamp   [3]rootStamp
-	stampAt time.Time
+	stamp         [3]rootStamp
+	stampAt       time.Time
+	stampPathsEnv uint64
+	stampPortable string
+	stampPaths    [3]string
 }
 
 // rootStamp is a file's time and size, or that it wasn't there.
@@ -94,6 +98,7 @@ type heldValue struct {
 
 func init() {
 	catalog.Forget = Changed
+	catalog.ForgetPath = ChangedPath
 	prevUserSame := catalog.UserSame
 	catalog.UserSame = func(bare string) (string, bool) {
 		if holdingNow() {
@@ -163,6 +168,21 @@ func Changed() {
 	dropHeld()
 }
 
+// ChangedPath is Changed scoped to the written paths in filememo, so
+// unrelated model cache files stay warm across the catalog rebuild.
+func ChangedPath(paths ...string) {
+	filememo.ForgetPath(paths...)
+	dropHeld()
+}
+
+// Gen is held's write generation, moved on by every Changed / dropHeld.
+func Gen() uint64 {
+	held.Lock()
+	g := held.gen
+	held.Unlock()
+	return g
+}
+
 // dropHeld is Changed for what is built on the plugins alone, which
 // read their files afresh each time.
 func dropHeld() {
@@ -191,7 +211,8 @@ func StampNow() Stamp {
 	held.Lock()
 	gen := held.gen
 	held.Unlock()
-	return Stamp{gen: gen, fgen: filememo.Gen(), env: environSum(), roots: stampNowFiles()}
+	env := environSum()
+	return Stamp{gen: gen, fgen: filememo.Gen(), env: env, roots: stampNowFiles(env)}
 }
 
 // stampLooks counts StampNow's looks at its files, for a test.
@@ -204,16 +225,25 @@ var stampLooks atomic.Int64
 // Providers page poll spent (~600 of them a poll with 200 providers).
 // Another process's write is seen by the next request, as Hold's look
 // sees it.
-func stampNowFiles() [3]rootStamp {
+func stampNowFiles(env uint64) [3]rootStamp {
+	port := appdir.Portable()
 	held.Lock()
 	roots, fresh := held.stamp, held.holds > 0 && !held.stampAt.IsZero() && time.Since(held.stampAt) < heldFor
+	paths := held.stampPaths
+	pathsOK := paths[0] != "" && held.stampPathsEnv == env && held.stampPortable == port
 	held.Unlock()
 	if fresh {
 		return roots
 	}
+	if !pathsOK {
+		paths = [3]string{Path(), settings.Path(), catalog.CachePath()}
+	}
 	stampLooks.Add(1)
-	roots = [3]rootStamp{stampOf(Path()), stampOf(settings.Path()), stampOf(catalog.CachePath())}
+	roots = [3]rootStamp{stampOf(paths[0]), stampOf(paths[1]), stampOf(paths[2])}
 	held.Lock()
+	if !pathsOK {
+		held.stampPaths, held.stampPathsEnv, held.stampPortable = paths, env, port
+	}
 	if held.holds > 0 {
 		held.stamp, held.stampAt = roots, time.Now()
 	}

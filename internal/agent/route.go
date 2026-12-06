@@ -112,7 +112,7 @@ func buildVia(agent, prefix string) []Option {
 	// the agent's models in an order of their own (elis_pina on X: a model
 	// added late listed before the newer ones). CatalogFor itself stays in
 	// the catalog's order: what fits an agent's own menu cap comes from it
-	shown = provider.PickOrder(agent, shown)
+	shown = provider.PickOrderShared(agent, shown)
 	// own: whether a provider is the account the agent is signed in to,
 	// asked once a provider (OwnPaused reads the saved logins); a plugin's
 	// for the agent's own vendor (Grok moved onto its plugin) is when it
@@ -154,6 +154,27 @@ func buildVia(agent, prefix string) []Option {
 		return u
 	}
 	fast, ultra := provider.FastPicks(agent), provider.UltraPicks(agent)
+	var fastSet, ultraSet map[string]bool
+	if len(fast) > 0 {
+		fastSet = make(map[string]bool, len(fast))
+		for _, id := range fast {
+			fastSet[id] = true
+		}
+	}
+	if len(ultra) > 0 {
+		ultraSet = make(map[string]bool, len(ultra))
+		for _, id := range ultra {
+			ultraSet[id] = true
+		}
+	}
+	nGroups := 0
+	for _, e := range shown {
+		if e.Group != "" {
+			nGroups++
+		}
+	}
+	groups = make([]Option, 0, len(shown))
+	out = make([]Option, 0, len(shown)-nGroups)
 	set := settings.Shared()   // the prices the user set, read once for the list
 	var tiered map[string]bool // provider.UltraModels, read at the first fast model
 	for _, e := range shown {
@@ -174,13 +195,13 @@ func buildVia(agent, prefix string) []Option {
 		}
 		// a model with a fast mode is switched fast in the picker (#954)
 		if provider.CanFast(*e.Provider, e.Model) {
-			o.FastFor, o.Fast = agent, slices.Contains(fast, e.ID)
+			o.FastFor, o.Fast = agent, fastSet[e.ID]
 			o.OwnFast = provider.OwnFast(*e.Provider, e.Model)
 			if tiered == nil {
 				tiered = provider.UltraModels()
 			}
 			if provider.UltraOn(*e.Provider, e.Model, tiered) {
-				o.UltraOK, o.Ultra = true, o.Fast && slices.Contains(ultra, e.ID)
+				o.UltraOK, o.Ultra = true, o.Fast && ultraSet[e.ID]
 			}
 		}
 		out = append(out, o)
@@ -396,13 +417,13 @@ func buildModels(agent string) []catalog.Model {
 	// the providers built once for all the models' prices, not for each:
 	// dsh's round at every start built them for each of hundreds
 	defer provider.Hold()()
-	var out []catalog.Model
 	agent, shown := catalogShown(agent)
+	out := make([]catalog.Model, 0, len(shown))
 	labels := provider.LabelsFor(agent, shown)
 	// a model magpie describes images to takes them (provider.Described)
 	seen := describedNow()
 	// the agent's own Long conversations, if it has one (ForAgent)
-	st, find := settings.Load().ForAgent(agent), provider.FoundOnce(provider.GroupFinder())
+	st, find := settings.Load().ForAgent(agent), provider.SharedGroupFinder()
 	priceOf := provider.AgentPricer(st, find)
 	members := func(id string) []provider.Member {
 		_, ms, _ := find(id)
@@ -410,6 +431,39 @@ func buildModels(agent string) []catalog.Model {
 	}
 	// the models Codex's accounts offer Ultrafast on, read once a list
 	ultra := sync.OnceValue(provider.UltraModels)
+	type pmKey struct{ pid, user, model string }
+	type pmFacts struct {
+		imgCap    int
+		apis      []string
+		endpoints []string
+		canFast   bool
+		ultraOn   bool
+		codexGPT  bool
+		maySeal   bool
+	}
+	factsCache := make(map[pmKey]pmFacts, 512)
+	factsOf := func(p provider.Provider, model string) pmFacts {
+		var user string
+		if p.Account != nil {
+			user = p.Account.User
+		}
+		k := pmKey{p.ID, user, model}
+		if f, ok := factsCache[k]; ok {
+			return f
+		}
+		e := provider.Entry{Provider: &p, Model: model}
+		f := pmFacts{
+			imgCap:    p.ImageCapOf(p.ListedModelID(model)),
+			apis:      modelAPIs(&p, model),
+			endpoints: provider.NativeEndpoints(e),
+			canFast:   provider.CanFast(p, model),
+			ultraOn:   provider.UltraOn(p, model, ultra()),
+			codexGPT:  p.Account != nil && p.Account.Agent == "codex" && strings.HasPrefix(p.OwnModelID(model), "gpt-"),
+			maySeal:   provider.CodexMaySeal(p),
+		}
+		factsCache[k] = f
+		return f
+	}
 	// dsh's picker heads its models by route, so with Provider before
 	// model names it gets a route per provider (dshRouteOf)
 	headed := (agent == "dsh" || agent == dsbotID) && provider.SuffixModeFor(agent) == provider.SuffixFirst
@@ -440,11 +494,15 @@ func buildModels(agent string) []catalog.Model {
 				m.HeadingKey = headingKey[name]
 			}
 		}
+		var mf pmFacts
+		var grpMembers []provider.Member
 		if e.Group == "" {
-			m.ImageCountBudget = e.Provider.ImageCapOf(e.Provider.ListedModelID(e.Model))
+			mf = factsOf(*e.Provider, e.Model)
+			m.ImageCountBudget = mf.imgCap
 		} else {
-			for _, member := range members(e.ID) {
-				cap := member.Provider.ImageCapOf(member.Provider.ListedModelID(member.Model))
+			grpMembers = members(e.ID)
+			for _, member := range grpMembers {
+				cap := factsOf(member.Provider, member.Model).imgCap
 				if cap > 0 && (m.ImageCountBudget == 0 || cap < m.ImageCountBudget) {
 					m.ImageCountBudget = cap
 				}
@@ -471,42 +529,67 @@ func buildModels(agent string) []catalog.Model {
 		// GPT group's tool-call arguments stream as the member sends them
 		// instead of being held for a Chat answer
 		if e.Group == "" {
-			m.APIs = modelAPIs(e.Provider, e.Model)
-		} else if api := provider.GroupAPI(members(e.ID)); api != "" {
-			m.APIs = []string{string(api)}
-		} else if agent == "dsh" || agent == dsbotID {
-			// dsh has a route per API, so a group every member of which
-			// is best on Messages or Gemini's goes on that route, as
-			// each member alone would (01huadalang on Discord)
-			m.APIs, m.AsksAdaptively = dshGroupAPIs(members(e.ID))
+			m.APIs = mf.apis
+		} else {
+			bestResp, allTakeResp := false, true
+			var commonEndpoints []string
+			for mi, member := range grpMembers {
+				f := factsOf(member.Provider, member.Model)
+				if len(f.endpoints) > 0 {
+					if !slices.Contains(f.endpoints, "/v1/responses") {
+						allTakeResp = false
+					} else if len(f.apis) > 0 && slices.Contains(f.apis, string(provider.Responses)) {
+						bestResp = true
+					}
+				}
+				if mi == 0 {
+					commonEndpoints = slices.Clone(f.endpoints)
+				} else {
+					commonEndpoints = slices.DeleteFunc(commonEndpoints, func(ep string) bool { return !slices.Contains(f.endpoints, ep) })
+				}
+			}
+			if bestResp && allTakeResp {
+				m.APIs = []string{string(provider.Responses)}
+			} else if agent == "dsh" || agent == dsbotID {
+				// dsh has a route per API, so a group every member of which
+				// is best on Messages or Gemini's goes on that route, as
+				// each member alone would (01huadalang on Discord)
+				m.APIs, m.AsksAdaptively = dshGroupAPIs(grpMembers)
+			}
+			m.Endpoints = commonEndpoints
 		}
 		// the service tiers Codex is offered on it, as the gateway's own
 		// lists offer them: Fast in the Codex CLI magpie writes
 		// magpie-models.json for (#1530)
-		provider.CodexTiersWith(&m, e, members, ultra)
-		if agent == "codex" {
-			provider.CodexSeals(&m, e, members)
-		}
-		if agent == "codex" {
-			// the entry its vendor lists the model under in Codex's own
-			// shape, handed on as it is (codexcat)
-			m.Codex = e.Codex
-		}
-		// the gateway paths it goes on untranslated, as /v1/models says
-		// them: what an agent plugin's connect is told (cleary5779)
-		m.Endpoints = provider.NativeEndpoints(e)
-		if e.Group != "" {
-			// a group's, the APIs every member relays as it is
-			// (provider.GroupEndpoints), which /v1/models leaves out: a
-			// remote magpie sends a group's request on in the client's
-			// API, for the other side to pick per member
-			m.Endpoints = provider.GroupEndpoints(members(e.ID))
-		}
-		// Codex's /fast on a ChatGPT account's own GPT model, which
-		// OpenCode has no command for and takes as variants (#2379); a
-		// group is sent fast as the group says, as a fast pick is
-		if a := e.Provider.Account; e.Group == "" && a != nil && a.Agent == "codex" {
-			m.CodexFast = provider.CanFast(*e.Provider, e.Model)
+		if e.Group == "" {
+			provider.CodexTiersWith(&m, e, members, ultra)
+			if agent == "codex" {
+				m.Seals = mf.maySeal
+				m.Codex = e.Codex
+			}
+			m.Endpoints = mf.endpoints
+			if a := e.Provider.Account; a != nil && a.Agent == "codex" {
+				m.CodexFast = mf.canFast
+			}
+		} else {
+			fast, ultrafast := false, false
+			for _, mb := range grpMembers {
+				f := factsOf(mb.Provider, mb.Model)
+				if f.codexGPT {
+					m.Fast = true
+				}
+				fast = fast || f.canFast
+				ultrafast = ultrafast || f.ultraOn
+				if agent == "codex" && f.maySeal {
+					m.Seals = true
+				}
+			}
+			if !m.Fast && fast {
+				m.Tiers = []string{"priority"}
+			}
+			if ultrafast {
+				m.Tiers = []string{"priority", "ultrafast"}
+			}
 		}
 		m.Efforts, m.Keys, m.APIs, m.Endpoints = slices.Clip(m.Efforts), slices.Clip(m.Keys), slices.Clip(m.APIs), slices.Clip(m.Endpoints)
 		m.InputModalities, m.OutputModalities, m.Tiers, m.Codex = slices.Clip(m.InputModalities), slices.Clip(m.OutputModalities), slices.Clip(m.Tiers), slices.Clip(m.Codex)

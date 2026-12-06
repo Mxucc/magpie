@@ -312,25 +312,34 @@ func iconExt(b []byte) string {
 // picked in the editor is stored before its provider is saved, so a fresh
 // one stays.
 func pruneIcons(f file) {
-	used := map[string]bool{}
-	for _, p := range f.Providers {
-		if name, ok := strings.CutPrefix(p.Icon, iconPrefix); ok {
-			used[name] = true
-		}
-	}
-	for _, name := range keptPluginIcons() {
-		used[name] = true
-	}
-	for _, name := range keptPartnerIcons() {
-		used[name] = true
-	}
 	ents, _ := os.ReadDir(IconDir())
+	cutoff := time.Now().Add(-time.Hour)
+	var stale []os.DirEntry
 	for _, e := range ents {
-		if !iconName.MatchString(e.Name()) || used[e.Name()] {
+		if !iconName.MatchString(e.Name()) {
 			continue
 		}
-		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
-			os.Remove(filepath.Join(IconDir(), e.Name()))
+		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+			stale = append(stale, e)
+		}
+	}
+	if len(stale) > 0 {
+		used := map[string]bool{}
+		for _, p := range f.Providers {
+			if name, ok := strings.CutPrefix(p.Icon, iconPrefix); ok {
+				used[name] = true
+			}
+		}
+		for _, name := range keptPluginIcons() {
+			used[name] = true
+		}
+		for _, name := range keptPartnerIcons() {
+			used[name] = true
+		}
+		for _, e := range stale {
+			if !used[e.Name()] {
+				os.Remove(filepath.Join(IconDir(), e.Name()))
+			}
 		}
 	}
 	pruneSmallIcons()

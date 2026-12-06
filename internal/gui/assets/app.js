@@ -6418,15 +6418,13 @@ function renderProviders(quiet) {
   view.removeAttribute("aria-busy");
   closeProtoMenu();
   syncURL();
-  const onList = $("#providers"), offList = $("#offProviders");
-  onList.replaceChildren();
-  offList.replaceChildren();
+  const onList = $("#providers"), offList = $("#offProviders"), onFrag = new DocumentFragment(), offFrag = new DocumentFragment();
   homeProvPrefRows(); // an editor's warm-ups and check-in, back in the page
   provPrefMount = null;
   $("#foldOff").title = t(offFolded ? "Show the providers turned off" : "Fold the providers turned off away");
   let dialog = null; // the editor, if one is open
   for (const p of providers.providers) {
-    const list = p.off ? offList : onList;
+    const list = p.off ? offFrag : onFrag;
     const open = editing === p.id;
     const row = el("div", "row provider" + (open ? " selected" : "") + (p.off ? " off" : ""));
     row.dataset.id = p.id;
@@ -6514,6 +6512,8 @@ function renderProviders(quiet) {
     list.append(row);
     if (open) dialog = renderEditor(p);
   }
+  onList.replaceChildren(onFrag);
+  offList.replaceChildren(offFrag);
   self.pvGroups?.();
   findProviders();
   // while picking (pvpick.js), its rows and bar take the place of these
@@ -6694,14 +6694,17 @@ function providerSwitch(p) {
 
 // switchProvider saves it on or off at once, leaving an editor open as it
 // was; the agents' own model lists follow.
+function syncAgentsState() {
+  syncAgentsState.p ||= api("state").then((s) => { state = s; renderAgents(); }, () => {}).finally(() => { syncAgentsState.p = null; });
+}
+
 async function switchProvider(p, on, s) {
   s?.classList.toggle("on", on);
   try {
     providers = await api("provider/" + (on ? "on" : "off"), { id: p.id });
     renderProviders();
-    state = await api("state");
-    renderAgents();
     saidMoved(t(on ? "{name} is on" : "{name} is off: agents no longer get its models", { name: p.name }));
+    syncAgentsState();
   } catch (e) {
     s?.classList.toggle("on", !on);
     statusErr(e);
@@ -15820,17 +15823,12 @@ async function providerAction(action, body, okMsg, base = "provider/") {
     const was = editing;
     providers = await api(base + action, body);
     dropSigningIn(was); // saved or removed, the editor takes its sign-in with it
-    editing = null;
-    draft = null;
-    importing = null;
-    adding = false;
-    presetQuery = "";
+    editing = draft = importing = null; adding = false; presetQuery = "";
     renderProviders();
-    state = await api("state");
-    renderAgents();
     // a provider saved at the region its key is of (providers.placed, the
     // region's name): Sidrune AI's China key typed in at Global
     saidMoved(providers.placed ? t("Saved at {region}: the key is that region's", { region: t(providers.placed) }) : okMsg);
+    syncAgentsState();
     return true;
   } catch (e) {
     // a Remove may have gone through before what failed: the list as it is

@@ -808,7 +808,7 @@ func groupsState() groupsJSON {
 
 	// every provider's models read once for the groups, not once a group
 	// (#1762)
-	find := groupsOnce(provider.GroupFinder())
+	find := provider.SharedGroupFinder()
 	refind := provider.FoundChanged()
 	for _, g := range all {
 		gj := groupJSON{Group: g, Info: []memberJSON{}, Holds: []string{}, Offers: []string{}, Shared: []string{}, Patterns: []provider.PatternHit{}, Refind: refind[g.ID]}
@@ -1147,6 +1147,7 @@ func groupRoutes(mux *http.ServeMux) {
 		st := groupsState()
 		st.Moved, st.Shared = moved, shared
 		writeJSON(rw, st)
+		noteFreshAnswer(r)
 	})
 }
 

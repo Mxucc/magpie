@@ -118,13 +118,20 @@ func Keep(path string, valid Valid, perm fs.FileMode) error {
 		return err
 	}
 	if valid(b) {
-		if old, err := os.ReadFile(Bak(path)); err == nil && bytes.Equal(old, b) {
-			return nil
-		}
-		return steady.WriteFile(Bak(path), b, perm)
+		return KeepKnownGood(path, b, perm)
 	}
 	_, err = KeepBad(path, b)
 	return err
+}
+
+// KeepKnownGood writes b as path's last good generation when b was already
+// read from path and verified valid (for example, matching the digest of
+// magpie's own previous atomic write).
+func KeepKnownGood(path string, b []byte, perm fs.FileMode) error {
+	if old, err := os.ReadFile(Bak(path)); err == nil && bytes.Equal(old, b) {
+		return nil
+	}
+	return steady.WriteFile(Bak(path), b, perm)
 }
 
 // ErrEdited is a file the user edits by hand that is there, not empty
@@ -154,17 +161,29 @@ func (e *EditedError) Unwrap() error { return ErrEdited }
 // one, which a crash leaves (#1505), is kept aside and written over as
 // Keep does.
 func KeepEdited(path string, valid Valid, perm fs.FileMode) error {
+	_, err := KeepEditedBytes(path, valid, perm)
+	return err
+}
+
+// KeepEditedBytes is KeepEdited, returning the valid bytes read from path
+// (or nil when path wasn't there or was empty/zeroed) so the caller need
+// not read path a second time.
+func KeepEditedBytes(path string, valid Valid, perm fs.FileMode) ([]byte, error) {
 	b, err := steady.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !valid(b) && Edited(b) {
-		return &EditedError{Path: path, Why: why(b)}
+	if valid(b) {
+		return b, KeepKnownGood(path, b, perm)
 	}
-	return Keep(path, valid, perm)
+	if Edited(b) {
+		return nil, &EditedError{Path: path, Why: why(b)}
+	}
+	_, err = KeepBad(path, b)
+	return nil, err
 }
 
 // Edited is whether b, a file's contents that aren't valid, are someone's

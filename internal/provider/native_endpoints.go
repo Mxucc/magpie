@@ -38,17 +38,57 @@ func PreferredEndpoint(e Entry, members func(id string) []Member) string {
 // order p speaks them: none for a model every request to is translated
 // anyway.
 func relayed(p Provider, model string) []Protocol {
-	if p.Native(model) == "" {
-		return nil
+	if p.Account != nil {
+		switch p.Account.Agent {
+		case "claude", "devin":
+			return nil
+		}
 	}
 	apis := p.APIs(model)
 	var out []Protocol
-	for _, pr := range p.Speaks() {
+	for pr := range p.speaking {
 		if slices.Contains(Protocols, pr) && (apis == nil || slices.Contains(apis, pr)) {
 			out = append(out, pr)
 		}
 	}
 	return out
+}
+
+func nativeAndResponses(p Provider, model string) (Protocol, bool) {
+	if p.Account != nil {
+		switch p.Account.Agent {
+		case "claude", "devin":
+			return "", false
+		}
+	}
+	apis := p.APIs(model)
+	var buf [4]Protocol
+	out := buf[:0]
+	hasResp := false
+	for pr := range p.speaking {
+		if slices.Contains(Protocols, pr) && (apis == nil || slices.Contains(apis, pr)) {
+			out = append(out, pr)
+			if pr == Responses {
+				hasResp = true
+			}
+		}
+	}
+	if len(out) == 0 {
+		return "", false
+	}
+	if pr := p.RemotePrefers(model); pr != "" && slices.Contains(out, pr) {
+		return pr, hasResp
+	}
+	if hasResp && p.ResponsesFirst(model) {
+		return Responses, true
+	}
+	if p.MessagesFirst(model) && slices.Contains(out, Anthropic) {
+		return Anthropic, hasResp
+	}
+	if pr := Protocol(p.BaseAPI); pr != "" && slices.Contains(out, pr) {
+		return pr, hasResp
+	}
+	return out[0], hasResp
 }
 
 func endpointsOf(prs []Protocol) []string {
@@ -95,11 +135,11 @@ func GroupEndpoints(ms []Member) []string {
 func GroupAPI(ms []Member) Protocol {
 	best := false
 	for _, m := range ms {
-		n := m.Provider.Native(m.Model)
+		n, hasResp := nativeAndResponses(m.Provider, m.Model)
 		if n == "" {
 			continue
 		}
-		if !slices.Contains(relayed(m.Provider, m.Model), Responses) {
+		if !hasResp {
 			return ""
 		}
 		best = best || n == Responses

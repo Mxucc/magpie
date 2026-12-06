@@ -76,8 +76,49 @@ func CatalogFor(agent string) (shown, hidden []Entry) {
 	return slices.Clone(c.shown), slices.Clone(c.hidden)
 }
 
+// SharedCatalogShown is CatalogFor's shown list, shared read-only.
+func SharedCatalogShown(agent string) []Entry {
+	return catalogKept(agent).shown
+}
+
+// plainCatalogAgent reports whether agent has no per-agent catalog
+// narrowing, ordering, picks or context windows of its own, so its
+// CatalogFor lists are identical to "".
+func plainCatalogAgent(agent string) bool {
+	low := strings.ToLower(strings.TrimSpace(agent))
+	if low == "" || low == "codex" {
+		return false
+	}
+	s := heldSettings()
+	if _, ok := s.Visible[low]; ok {
+		return false
+	}
+	if _, ok := s.Visible[""]; ok {
+		return false
+	}
+	if len(s.OrderedModels[low]) > 0 || len(s.OrderedModels[""]) > 0 {
+		return false
+	}
+	if _, ok := s.PickedModels[low]; ok {
+		return false
+	}
+	if _, ok := s.PickedModels[""]; ok {
+		return false
+	}
+	if len(s.HiddenModels[low]) > 0 || len(s.HiddenModels[""]) > 0 {
+		return false
+	}
+	if len(s.AgentContexts[low]) > 0 || len(s.AgentContexts[""]) > 0 {
+		return false
+	}
+	return true
+}
+
 // catalogKept is CatalogFor's lists as kept, only for reading.
 func catalogKept(agent string) catalogLists {
+	if plainCatalogAgent(agent) {
+		agent = ""
+	}
 	return keptOf("catalog-for\x00"+agent, func() catalogLists {
 		catalogsBuilt.Add(1)
 		s, h := catalogFor(agent)
@@ -93,6 +134,7 @@ var catalogsBuilt atomic.Int64
 func catalogFor(agent string) (shown, hidden []Entry) {
 	listed, hidden := ListedFor(agent)
 	off := ModelOff(agent)
+	shown = make([]Entry, 0, len(listed))
 	for _, e := range listed {
 		if off(e.ID) {
 			hidden = append(hidden, e)

@@ -410,8 +410,20 @@ func writePrivate(path string, b []byte) error {
 	if fileHolds(path, b, 0o600) { // the file has these bytes (#6289): nothing moves
 		return nil
 	}
-	defer filememo.Forget() // read again, where a request holds it
-	return writePrivateQuiet(path, b)
+	return writePrivateKnownDiff(path, b)
+}
+
+func writePrivateKnownDiff(path string, b []byte) error {
+	orig := path
+	path, err := edit.Target(path) // a symlink stays, its target written
+	if err != nil {
+		return err
+	}
+	defer filememo.ForgetPath(orig, path) // read again, where a request holds it
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return steady.WriteFile(path, b, 0o600)
 }
 
 // writePrivateQuiet is writePrivate with nothing read forgotten: a

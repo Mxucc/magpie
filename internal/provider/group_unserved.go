@@ -3,6 +3,7 @@ package provider
 import (
 	"cmp"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -48,12 +49,23 @@ func (u UnservedGroup) Pickable() bool {
 // and every group while the user's groups aren't served (Groups has none
 // then).
 func UnservedGroups(agent string) []UnservedGroup {
+	key := strings.ToLower(strings.TrimSpace(agent))
+	if plainCatalogAgent(key) {
+		key = ""
+	}
+	return slices.Clone(heldOf("unserved-groups\x00"+key, func() []UnservedGroup {
+		return slices.Clip(buildUnservedGroups(key))
+	}))
+}
+
+func buildUnservedGroups(agent string) []UnservedGroup {
 	entries := providerEntries()
 	all := sharedGroupsIn(entries)
 	if !slices.ContainsFunc(all, func(g Group) bool { return !g.Auto && !g.Hidden }) {
 		return nil
 	}
-	shown, hidden := CatalogFor(agent)
+	cat := catalogKept(agent)
+	shown, hidden := cat.shown, cat.hidden
 	byGroup := func(list []Entry) map[string]Entry {
 		m := make(map[string]Entry, len(list))
 		for _, e := range list {

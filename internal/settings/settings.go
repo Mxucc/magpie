@@ -9,6 +9,7 @@ package settings
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2513,6 +2514,20 @@ func LoadChecked() (Settings, error) {
 // a caller never writes into its maps or slices (append reallocates, as
 // each slice is held at its length), and one that changes anything takes
 // Load's copy instead. Unreadable, it is Load's defaults as they are.
+// SharedSum is the SHA-256 digest of settings.json as filememo holds it,
+// or zero when no readable file is there.
+func SharedSum() [32]byte {
+	fileMu.RLock()
+	defer fileMu.RUnlock()
+	sum, err := filememo.Read("settings-sum", Path(), func(b []byte) ([32]byte, error) {
+		return sha256.Sum256(b), nil
+	})
+	if err != nil {
+		return [32]byte{}
+	}
+	return sum
+}
+
 func Shared() Settings {
 	fileMu.RLock()
 	defer fileMu.RUnlock()
@@ -3628,7 +3643,9 @@ func saveOwn(s Settings, recording, reads bool) error {
 		return err
 	}
 	// a request holding the catalog holds the settings too: it sees these
-	if catalog.Forget != nil {
+	if catalog.ForgetPath != nil {
+		catalog.ForgetPath(Path())
+	} else if catalog.Forget != nil {
 		catalog.Forget()
 	}
 	return nil
