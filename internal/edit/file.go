@@ -179,6 +179,7 @@ func (b *Batch) Reap() {
 // writeAtomic is WriteAtomic but the reaping: it returns the path it wrote
 // (a link's target) and whether it wrote it.
 func writeAtomic(path string, data []byte) (string, bool, error) {
+	orig := path
 	path, err := Target(path)
 	if err != nil {
 		return path, false, err
@@ -198,8 +199,8 @@ func writeAtomic(path string, data []byte) (string, bool, error) {
 	// read again, where a request holds it; a file left alone above keeps
 	// what was held of every file (a catalog sync writes each agent's
 	// files each round, almost always as they are)
-	defer filememo.Forget()
 	if hardLinked(path) {
+		defer filememo.Forget()
 		f, err := os.OpenFile(path, os.O_WRONLY, 0)
 		if err == nil {
 			if err := writeInPlace(f, data); err != nil {
@@ -214,6 +215,8 @@ func writeAtomic(path string, data []byte) (string, bool, error) {
 		if !errors.Is(err, fs.ErrPermission) {
 			return path, false, err
 		}
+	} else {
+		defer filememo.ForgetPath(orig, path)
 	}
 	mode := fs.FileMode(0o644)
 	st, statErr := os.Stat(path)

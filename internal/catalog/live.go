@@ -552,12 +552,30 @@ func liveSince(provider string, models []Model, now time.Time) map[string]time.T
 var Changed func()
 
 // Forget, when set, is told so first: the provider package drops the
-// catalog a request holds (provider.Hold).
-var Forget func()
+// catalog a request holds (provider.Hold). ForgetPath is Forget scoped to
+// the written paths' filememo entries.
+var (
+	Forget     func()
+	ForgetPath func(paths ...string)
+)
 
 // Touched tells Forget and Changed, if set.
 func Touched() {
 	if Forget != nil {
+		Forget()
+	}
+	if Changed != nil {
+		Changed()
+	}
+}
+
+// TouchedPath is Touched when the caller knows which file(s) changed, so
+// unrelated filememo entries (such as per-provider model cache files) stay
+// warm across the catalog rebuild.
+func TouchedPath(paths ...string) {
+	if ForgetPath != nil {
+		ForgetPath(paths...)
+	} else if Forget != nil {
 		Forget()
 	}
 	if Changed != nil {

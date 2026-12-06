@@ -141,13 +141,13 @@ func listedFast(p Provider, model string) bool {
 	}
 	// on OpenAI's Responses API: a request translated for its Chat API is
 	// told no tier (TestCursorPluginFast)
-	if HostOf(p.Responses) == "api.openai.com" && openAIFast.MatchString(own) {
-		return true
+	if HostOf(p.Responses) == "api.openai.com" {
+		return hasOpenAIFastPrefix(own)
 	}
 	if HostOf(p.Anthropic) == "api.anthropic.com" && ClaudeFast(own) {
 		return true
 	}
-	return OwnFast(p, model)
+	return p.AddedByAddress() && (p.Responses != "" || p.Chat != "") && hasOpenAIFastPrefix(modelSlug(own))
 }
 
 // RemoteTiers are the service tiers another magpie's list says it offers
@@ -180,7 +180,11 @@ func OwnFast(p Provider, model string) bool {
 	if !p.AddedByAddress() || p.IsBedrock() || HostOf(p.Responses) == "api.openai.com" {
 		return false
 	}
-	return (p.Responses != "" || p.Chat != "") && openAIFast.MatchString(modelSlug(p.OwnModelID(model)))
+	return (p.Responses != "" || p.Chat != "") && hasOpenAIFastPrefix(modelSlug(p.OwnModelID(model)))
+}
+
+func hasOpenAIFastPrefix(s string) bool {
+	return strings.HasPrefix(s, "gpt-") || len(s) >= 2 && s[0] == 'o' && s[1] >= '0' && s[1] <= '9'
 }
 
 // AddedByAddress reports whether the user added the provider by its
@@ -200,11 +204,8 @@ func modelSlug(model string) string {
 	return model
 }
 
-var (
-	openAIFast = lazyre.New(`^(gpt-|o\d)`)
-	// a dated id is its model's: claude-opus-4-8-20260501
-	claudeDated = lazyre.New(`-\d{8}$`)
-)
+// a dated id is its model's: claude-opus-4-8-20260501
+var claudeDated = lazyre.New(`-\d{8}$`)
 
 // claudeFastModels are the Claude models with fast mode (speed "fast",
 // beta fast-mode-2026-02-01). Fable 5.2 has it from its launch

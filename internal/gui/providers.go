@@ -2006,7 +2006,7 @@ func providersState() providersJSON {
 		}
 		s.Excluded = append(s.Excluded, e)
 	}
-	findGroup := groupsOnce(provider.GroupFinder())
+	findGroup := provider.SharedGroupFinder()
 	s.Deciders = deciderRefs(nil)
 	uses := agentUses(agents, findGroup)
 	desktop := desktopNumbers(uses)
@@ -2277,7 +2277,11 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			fail(rw, err)
 			return
 		}
-		writeProvidersJSON(rw, providersState())
+		st := providersState()
+		if sum, ok := writeProvidersJSON(rw, st); ok {
+			keepProvidersSummed(st, sum)
+		}
+		noteFreshAnswer(r)
 	})
 	// several providers removed at once (eiyuuzaki2333 on X: many relays
 	// added, removed one at a time), each by provider.Delete as the
@@ -2323,8 +2327,10 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		}
 		st := providersState()
 		st.Moved, st.Unremoved = moved, unremoved
-		writeJSON(rw, st)
-		keepProviders(st) // as a provider action's: the panel's switch draws it
+		if sum, ok := writeProvidersJSON(rw, st); ok {
+			keepProvidersSummed(st, sum) // as a provider action's: the panel's switch draws it
+		}
+		noteFreshAnswer(r)
 	})
 	// a picture for a provider, picked in the editor: kept by content before
 	// the provider is saved, which then points at it. The page sends it as
@@ -3471,16 +3477,18 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// (not for one switched off, which is asked nothing)
 			if p, err := provider.Find(in.ID); err == nil && p.Ready() && !p.Off {
 				ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-				// and each key it didn't have before is given the models
-				// its own list has, beside it (PrefillNewKeys)
-				had := map[string]map[string]bool{in.ID: {}}
-				if old != nil {
-					for _, k := range old.KeyList() {
-						had[in.ID][k.ID] = true
-					}
-				}
 				var wg sync.WaitGroup
-				wg.Go(func() { provider.PrefillNewKeys(ctx, had, in.ID) })
+				if len(p.KeysOn()) >= 2 {
+					// and each key it didn't have before is given the models
+					// its own list has, beside it (PrefillNewKeys)
+					had := map[string]map[string]bool{in.ID: {}}
+					if old != nil {
+						for _, k := range old.KeyList() {
+							had[in.ID][k.ID] = true
+						}
+					}
+					wg.Go(func() { provider.PrefillNewKeys(ctx, had, in.ID) })
+				}
 				if old == nil || old.Key != p.Key {
 					if _, err := p.Fetch(ctx); err != nil {
 						// a key its vendor's other place keeps (Sidrune AI's
@@ -4095,10 +4103,12 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		st.Moved = moved
 		st.AgyMoved = agyMoved
 		st.Placed = placed
-		writeJSON(rw, st)
-		// the tray panel's account switch draws the kept list: a change
-		// made here is in it at once
-		keepProviders(st)
+		if sum, ok := writeProvidersJSON(rw, st); ok {
+			// the tray panel's account switch draws the kept list: a change
+			// made here is in it at once
+			keepProvidersSummed(st, sum)
+		}
+		noteFreshAnswer(r)
 	})
 	// How much of its allowance each of an agent's accounts has used.
 	mux.HandleFunc("GET /api/login/usage", func(rw http.ResponseWriter, r *http.Request) {
@@ -4173,9 +4183,10 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		st := providersState()
 		st.Moved = moved
 		st.AgyPick = agyPick
-		writeJSON(rw, st)
-		st.AgyPick = nil  // this answer's alone
-		keepProviders(st) // as a provider action's: the panel's switch draws it
+		if sum, ok := writeProvidersJSON(rw, st); ok {
+			keepProvidersSummed(st, sum) // as a provider action's: the panel's switch draws it
+		}
+		noteFreshAnswer(r)
 	})
 	// whether a Claude subscription's runs are Claude Code's interactive
 	// mode or -p, and why -p, for the Claude Code provider page; read when

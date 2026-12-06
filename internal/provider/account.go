@@ -139,7 +139,18 @@ type Account struct {
 // Claude models on Chat and Anthropic's. nil is not known, and every API
 // the provider speaks may be tried. One the user set for the model
 // (SetModelAPI) is the only one.
-func (p Provider) APIs(model string) []Protocol { return p.apisAmong(p.Speaks(), model) }
+func (p Provider) APIs(model string) []Protocol {
+	if proto, ok := p.apiSet(model); ok {
+		n := 0
+		for range p.speaking {
+			n++
+		}
+		if proto, ok := p.modelAPIAmong(n, proto); ok {
+			return []Protocol{proto}
+		}
+	}
+	return p.ListedAPIs(model)
+}
 
 // apisAmong is APIs with the protocols p speaks found already.
 func (p Provider) apisAmong(speaks []Protocol, model string) []Protocol {

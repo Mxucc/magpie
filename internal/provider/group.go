@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -1539,7 +1540,136 @@ func groupNamed(all []Group, id string) (string, bool) {
 
 // GroupFinder is FindGroup for looking up many: every provider's models
 // are read once, when the first group is looked up, not again for each.
+type foundGroupEntry struct {
+	g  Group
+	ms []Member
+	ok bool
+}
+
+type heldGroupFinder struct {
+	entries []Entry
+	idx     *entryIndex
+	gidx    groupIndex
+	off     func(pid, model string) bool
+	mu      sync.Mutex
+	found   map[string]foundGroupEntry
+}
+
+func newHeldGroupFinder(entries []Entry) *heldGroupFinder {
+	all := sharedGroupsIn(entries)
+	return &heldGroupFinder{
+		entries: entries,
+		idx:     indexOfEntries(entries),
+		gidx:    buildGroupIndex(all),
+		off:     disabledNow(),
+		found:   make(map[string]foundGroupEntry, len(all)),
+	}
+}
+
+func sharedHeldFinder() *heldGroupFinder {
+	return heldFrom("held-group-finder", providerEntries(), newHeldGroupFinder)
+}
+
+func heldFinderFor(entries []Entry) *heldGroupFinder {
+	if !holdingNow() {
+		return nil
+	}
+	return heldFrom("held-group-finder", entries, newHeldGroupFinder)
+}
+
+func (h *heldGroupFinder) lookup(gid string) foundGroupEntry {
+	h.mu.Lock()
+	if f, seen := h.found[gid]; seen {
+		h.mu.Unlock()
+		return f
+	}
+	h.mu.Unlock()
+	var f foundGroupEntry
+	if g, ok := h.gidx.routedOf(gid); ok && !g.Disabled {
+		groupsFound.Add(1)
+		f = foundGroupEntry{
+			g:  cloneGroup(g),
+			ms: slices.Clip(membersFoundIndexed(h.entries, h.idx, h.gidx, g, h.off, nil)),
+			ok: true,
+		}
+	}
+	h.mu.Lock()
+	if cur, seen := h.found[gid]; seen {
+		h.mu.Unlock()
+		return cur
+	}
+	h.found[gid] = f
+	h.mu.Unlock()
+	return f
+}
+
+func cloneMemberForCaller(m Member) Member {
+	m.Path = slices.Clone(m.Path)
+	m.Levels = slices.Clone(m.Levels)
+	if len(m.Via) > 0 {
+		m.Via = cloneGroups(m.Via)
+	}
+	if len(m.EffortMap) > 0 {
+		m.EffortMap = maps.Clone(m.EffortMap)
+	}
+	if len(m.Also) > 0 {
+		also := make([]Member, len(m.Also))
+		for i, o := range m.Also {
+			also[i] = cloneMemberForCaller(o)
+		}
+		m.Also = also
+	}
+	return m
+}
+
+func cloneMembersForCaller(ms []Member) []Member {
+	if ms == nil {
+		return nil
+	}
+	out := make([]Member, len(ms))
+	for i, m := range ms {
+		out[i] = cloneMemberForCaller(m)
+	}
+	return out
+}
+
+// SharedGroupFinder is GroupFinder for callers that only read the returned
+// Group and Member slice, sharing one memoized resolution across all
+// look-ups while a request holds the catalog.
+func SharedGroupFinder() func(id string) (Group, []Member, bool) {
+	if holdingNow() {
+		hf := sharedHeldFinder()
+		return func(id string) (Group, []Member, bool) {
+			gid, ok := GroupIDOf(id)
+			if !ok {
+				return Group{}, nil, false
+			}
+			f := hf.lookup(gid)
+			return f.g, f.ms, f.ok
+		}
+	}
+	return FoundOnce(unheldGroupFinder())
+}
+
 func GroupFinder() func(id string) (Group, []Member, bool) {
+	if holdingNow() {
+		hf := sharedHeldFinder()
+		return func(id string) (Group, []Member, bool) {
+			gid, ok := GroupIDOf(id)
+			if !ok {
+				return Group{}, nil, false
+			}
+			f := hf.lookup(gid)
+			if !f.ok {
+				return Group{}, nil, false
+			}
+			return cloneGroup(f.g), cloneMembersForCaller(f.ms), true
+		}
+	}
+	return unheldGroupFinder()
+}
+
+func unheldGroupFinder() func(id string) (Group, []Member, bool) {
 	var (
 		entries []Entry
 		idx     *entryIndex
@@ -1899,17 +2029,34 @@ func groupSharedKimi(e *Entry, ms []Member, entries []Entry, find entryOf) {
 }
 
 func buildGroupEntries(entries []Entry) []Entry {
-	var out []Entry
 	all := sharedGroupsIn(entries)
-	idx := indexOfEntries(entries)
-	find := idx.find
-	gidx := buildGroupIndex(all)
-	off := disabledNow()
+	out := make([]Entry, 0, len(all))
+	var (
+		idx  *entryIndex
+		find entryOf
+		gidx groupIndex
+		off  func(pid, model string) bool
+	)
+	hf := heldFinderFor(entries)
+	if hf != nil {
+		idx = hf.idx
+		find = idx.find
+	} else {
+		idx = indexOfEntries(entries)
+		find = idx.find
+		gidx = buildGroupIndex(all)
+		off = disabledNow()
+	}
 	for _, g := range all {
 		if g.Hidden || g.Disabled {
 			continue
 		}
-		ms := membersFoundIndexed(entries, idx, gidx, g, off, nil)
+		var ms []Member
+		if hf != nil {
+			ms = hf.lookup(g.ID).ms
+		} else {
+			ms = membersFoundIndexed(entries, idx, gidx, g, off, nil)
+		}
 		if len(ms) == 0 || DecisionGroup(ms) {
 			continue // a decision group answers System One, no agent's conversation
 		}

@@ -143,24 +143,26 @@ func templateModels() []rated { return ratedIn(providerEntries()) }
 // what a group following a template is made of as the groups are built
 // (followTemplate), where asking Served would build them again.
 func ratedIn(entries []Entry) []rated {
-	s := heldSettings()
-	var out []rated
-	for _, e := range entries {
-		if e.Group != "" || e.Provider == nil || nonChat.MatchString(strings.ToLower(e.Model)) {
-			continue
+	return heldFrom("rated-models", entries, func(entries []Entry) []rated {
+		s := heldSettings()
+		out := make([]rated, 0, len(entries))
+		for _, e := range entries {
+			if e.Group != "" || e.Provider == nil || nonChat.MatchString(strings.ToLower(e.Model)) {
+				continue
+			}
+			r := rated{e: e}
+			if pr, ok := MakerPrice(e.Model); ok {
+				r.out, r.maker = pr.Output, true
+			} else if pr, ok := priceOf(s, *e.Provider, true, e.Model, time.Time{}); ok {
+				// without a rate window's rate (#2463): a template weighs how
+				// strong a model is, which the hour it is made in doesn't change
+				r.out = pr.Output
+			}
+			r.small, r.tiny = sizeOf(e.Model)
+			out = append(out, r)
 		}
-		r := rated{e: e}
-		if pr, ok := MakerPrice(e.Model); ok {
-			r.out, r.maker = pr.Output, true
-		} else if pr, ok := priceOf(s, *e.Provider, true, e.Model, time.Time{}); ok {
-			// without a rate window's rate (#2463): a template weighs how
-			// strong a model is, which the hour it is made in doesn't change
-			r.out = pr.Output
-		}
-		r.small, r.tiny = sizeOf(e.Model)
-		out = append(out, r)
-	}
-	return out
+		return slices.Clip(out)
+	})
 }
 
 // strongest are the models ranked strongest first: a known maker's
@@ -168,7 +170,7 @@ func ratedIn(entries []Entry) []rated {
 // last; within each the newest, then the dearest. A model past tooDear is
 // left out.
 func strongest(ms []rated) []rated {
-	var out []rated
+	out := make([]rated, 0, len(ms))
 	for _, m := range ms {
 		if m.out <= tooDear {
 			out = append(out, m)
@@ -235,9 +237,10 @@ func btoi(b bool) int {
 // Templates are every template as the user's models make it now.
 func Templates() []Template {
 	ms, ds := templateModels(), OfferedDeciders(nil)
+	strong := strongest(ms)
 	out := make([]Template, 0, len(TemplateKinds))
 	for _, k := range TemplateKinds {
-		out = append(out, templateOf(k, ms, ds))
+		out = append(out, templateOfRanked(k, ms, strong, ds))
 	}
 	return out
 }
@@ -273,8 +276,11 @@ var TemplateIDs = map[string]string{TemplateSmart: "smart-split", TemplateThrift
 // templateOf is the template kind made of ms, its classifier a decider of
 // ds when there is one.
 func templateOf(kind string, ms []rated, ds []Entry) Template {
+	return templateOfRanked(kind, ms, strongest(ms), ds)
+}
+
+func templateOfRanked(kind string, ms, strong []rated, ds []Entry) Template {
 	t := Template{Kind: kind, Group: Group{Name: TemplateNames[kind], ID: TemplateIDs[kind], Routing: Ordered}}
-	strong := strongest(ms)
 	if len(strong) == 0 {
 		t.Why, t.Need = "no model to make it of: add a provider first", NeedProvider
 		return t

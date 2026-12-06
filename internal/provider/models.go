@@ -3,6 +3,7 @@ package provider
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2130,14 +2131,97 @@ func (p Provider) Listing() Listing {
 // poll of the Providers page built every provider's list and its newest
 // of each family again, 9 MB a poll in a real setup. What it gives is
 // shared, so read only.
+type siblingListingKey struct {
+	provSum [32]byte
+	setSum  [32]byte
+	catRoot rootStamp
+	env     uint64
+	livePtr *catalog.Model
+	liveLen int
+	liveAt  time.Time
+	liveOK  bool
+}
+
+type siblingListingEntry struct {
+	key siblingListingKey
+	val Listing
+	at  time.Time
+}
+
+var siblingListings struct {
+	sync.Mutex
+	byID map[string]siblingListingEntry
+}
+
+type listingContext struct {
+	setSum  [32]byte
+	catRoot rootStamp
+	env     uint64
+}
+
+func currentListingContext() listingContext {
+	return heldOf("listing-context", func() listingContext {
+		env := environSum()
+		return listingContext{
+			setSum:  settings.SharedSum(),
+			catRoot: stampNowFiles(env)[2],
+			env:     env,
+		}
+	})
+}
+
+func makeSiblingListingKey(p Provider) (siblingListingKey, bool) {
+	if p.Account != nil || p.IsPlugin() || p.IsRemoteMagpie() || p.ID == "" {
+		return siblingListingKey{}, false
+	}
+	pb, err := json.Marshal(p)
+	if err != nil {
+		return siblingListingKey{}, false
+	}
+	ctx := currentListingContext()
+	ms, at, ok := p.live()
+	var first *catalog.Model
+	if len(ms) > 0 {
+		first = &ms[0]
+	}
+	return siblingListingKey{
+		provSum: sha256.Sum256(pb),
+		setSum:  ctx.setSum,
+		catRoot: ctx.catRoot,
+		env:     ctx.env,
+		livePtr: first,
+		liveLen: len(ms),
+		liveAt:  at,
+		liveOK:  ok,
+	}, true
+}
+
 func KeptListing(p Provider) Listing {
 	return keptOf("listing:"+p.ID, func() Listing {
 		if q := sharedProviderIndex().look(p.ID); q != nil {
 			p = *q
 		}
+		key, cacheable := makeSiblingListingKey(p)
+		if cacheable && keptFor > 0 {
+			siblingListings.Lock()
+			e, ok := siblingListings.byID[p.ID]
+			siblingListings.Unlock()
+			if ok && e.key == key && time.Since(e.at) < keptFor {
+				return e.val
+			}
+		}
 		listingsBuilt.Add(1)
 		l := p.Listing()
-		return Listing{slices.Clip(l.Available), slices.Clip(l.Exposed), slices.Clip(l.Newest)}
+		out := Listing{slices.Clip(l.Available), slices.Clip(l.Exposed), slices.Clip(l.Newest)}
+		if cacheable && keptFor > 0 {
+			siblingListings.Lock()
+			if siblingListings.byID == nil || len(siblingListings.byID) > 2048 {
+				siblingListings.byID = map[string]siblingListingEntry{}
+			}
+			siblingListings.byID[p.ID] = siblingListingEntry{key: key, val: out, at: time.Now()}
+			siblingListings.Unlock()
+		}
+		return out
 	})
 }
 
@@ -4337,14 +4421,16 @@ func heldOffEntries() []Entry {
 
 // entriesOf is the catalog of the providers of, less the models off reports.
 func entriesOf(of func(Provider) bool, off func(pid, model string) bool) []Entry {
-	var out []Entry
-	s := settings.Load()
+	s := heldSettings()
 	gone := retiredNow() // its vendor said it is retired (retired.go)
-	for _, p := range All() {
+	all := sharedAll()
+	out := make([]Entry, 0, len(all)*8)
+	for i := range all {
+		p := all[i]
 		if !of(p) || p.DecideOnly() { // a dedicated decision API only routes
 			continue
 		}
-		for _, m := range p.Exposed() {
+		for _, m := range KeptListing(p).Exposed {
 			if off(p.ID, m.ID) { // the user turned it off (#1867)
 				continue
 			}
@@ -4887,6 +4973,19 @@ func SetModelOutputs(providerID string, outs map[string]int) error {
 	p, err := Find(providerID)
 	if err != nil {
 		return err
+	}
+	if len(outs) == 0 {
+		prefix := p.ID + "/"
+		has := false
+		for k := range settings.Shared().ModelOutputs {
+			if strings.HasPrefix(k, prefix) {
+				has = true
+				break
+			}
+		}
+		if !has {
+			return nil
+		}
 	}
 	s := settings.Load()
 	for model, n := range outs {

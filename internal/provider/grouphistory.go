@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -95,6 +96,10 @@ func storedGroups() ([]Group, bool) {
 	if err != nil {
 		return nil, false
 	}
+	return storedGroupsBytes(b)
+}
+
+func storedGroupsBytes(b []byte) ([]Group, bool) {
 	var f struct {
 		Groups []Group `json:"groups"`
 	}
@@ -109,6 +114,44 @@ func storedGroups() ([]Group, bool) {
 // a manual group's model, or magpie noting the models it has seen is
 // no new version (a version restored keeps those as they are).
 func sameVersion(a, b Group) bool {
+	if len(a.Rules) == 0 && len(b.Rules) == 0 && len(a.EffortMaps) == 0 && len(b.EffortMaps) == 0 {
+		return a.ID == b.ID &&
+			a.Name == b.Name &&
+			a.Note == b.Note &&
+			(a.Members == nil) == (b.Members == nil) &&
+			slices.Equal(a.Members, b.Members) &&
+			slices.Equal(a.Match, b.Match) &&
+			slices.Equal(a.Placed, b.Placed) &&
+			a.Routing == b.Routing &&
+			a.Affinity == b.Affinity &&
+			a.Sink == b.Sink &&
+			a.NoSink == b.NoSink &&
+			a.FirstToken == b.FirstToken &&
+			a.Patience == b.Patience &&
+			slices.Equal(a.Off, b.Off) &&
+			a.Review == b.Review &&
+			a.Classifier == b.Classifier &&
+			slices.Equal(a.ClassifierMore, b.ClassifierMore) &&
+			(a.IntentSure == nil) == (b.IntentSure == nil) &&
+			(a.IntentSure == nil || *a.IntentSure == *b.IntentSure) &&
+			a.ClassifyPrompt == b.ClassifyPrompt &&
+			a.ClassifyImage == b.ClassifyImage &&
+			a.Effort == b.Effort &&
+			a.Context == b.Context &&
+			a.Compact == b.Compact &&
+			slices.Equal(a.Levels, b.Levels) &&
+			slices.Equal(a.Fast, b.Fast) &&
+			slices.Equal(a.Ultra, b.Ultra) &&
+			maps.Equal(a.Weights, b.Weights) &&
+			a.Family == b.Family &&
+			a.Unlists == b.Unlists &&
+			slices.Equal(a.Accounts, b.Accounts) &&
+			slices.Equal(a.Keys, b.Keys) &&
+			a.Redact == b.Redact &&
+			a.Auto == b.Auto &&
+			a.Hidden == b.Hidden &&
+			a.Template == b.Template
+	}
 	return bytes.Equal(versionBytes(a), versionBytes(b))
 }
 
@@ -130,7 +173,25 @@ func asVersion(g Group) Group {
 // both as stored) changed it. A history that can't be read or written
 // leaves the save as it is: the history is a help, the group the user's.
 func recordGroups(was, now []Group) {
-	before, after := map[string]Group{}, map[string]Group{}
+	// Fast path for provider saves and group switches where stored group
+	// definitions stay in place without any version-worthy change.
+	if len(was) == len(now) {
+		same := true
+		for i := range was {
+			if was[i].Hidden != now[i].Hidden {
+				same = false
+				break
+			}
+			if !was[i].Hidden && !sameVersion(was[i], now[i]) {
+				same = false
+				break
+			}
+		}
+		if same {
+			return
+		}
+	}
+	before, after := make(map[string]Group, len(was)), make(map[string]Group, len(now))
 	for _, g := range was {
 		if !g.Hidden {
 			before[g.ID] = g
@@ -141,18 +202,20 @@ func recordGroups(was, now []Group) {
 			after[g.ID] = g
 		}
 	}
-	changed := false
+	var diffIDs []string
 	for id, g := range after {
 		if o, ok := before[id]; !ok || !sameVersion(o, g) {
-			changed = true
+			diffIDs = append(diffIDs, id)
 		}
 	}
+	removedAny := false
 	for id := range before {
 		if _, ok := after[id]; !ok {
-			changed = true
+			removedAny = true
+			break
 		}
 	}
-	if !changed {
+	if len(diffIDs) == 0 && !removedAny {
 		return
 	}
 	h, err := readHistory()
@@ -169,17 +232,10 @@ func recordGroups(was, now []Group) {
 		h.Groups[id] = append(vs, GroupVersion{V: v, At: at, Kind: kind, From: from, Group: asVersion(g)})
 	}
 	renamedFrom := map[string]bool{}
-	ids := make([]string, 0, len(after))
-	for id := range after {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
+	sort.Strings(diffIDs)
+	for _, id := range diffIDs {
 		g := after[id]
 		o, had := before[id]
-		if had && sameVersion(o, g) {
-			continue
-		}
 		kind := "changed"
 		if !had {
 			kind = "created"

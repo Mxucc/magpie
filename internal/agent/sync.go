@@ -165,11 +165,46 @@ func syncStep(name string, step func()) bool {
 // a save may start one while a command's end waits for them.
 var soon struct {
 	sync.Mutex
-	n    int
-	idle *sync.Cond
+	n        int
+	holds    int
+	deferred bool
+	idle     *sync.Cond
 }
 
 func init() { soon.idle = sync.NewCond(&soon.Mutex) }
+
+func runCatalogSyncSoon() {
+	defer func() {
+		soon.Lock()
+		if soon.n--; soon.n == 0 {
+			soon.idle.Broadcast()
+		}
+		soon.Unlock()
+	}()
+	SyncCatalog()
+}
+
+// HoldCatalogSync coalesces SyncCatalogSoon calls made while an API write
+// handler is still saving and building its HTTP response, launching a single
+// SyncCatalog round as soon as the last hold releases.
+func HoldCatalogSync() (release func()) {
+	soon.Lock()
+	soon.holds++
+	soon.Unlock()
+	return sync.OnceFunc(func() {
+		soon.Lock()
+		soon.holds--
+		run := soon.holds == 0 && soon.deferred
+		if run {
+			soon.deferred = false
+			soon.n++
+		}
+		soon.Unlock()
+		if run {
+			go runCatalogSyncSoon()
+		}
+	})
+}
 
 // SyncCatalogSoon is SyncCatalog behind the caller, which is what
 // catalog.Changed is set to: a group or a provider saved answers at once,
@@ -183,24 +218,25 @@ func init() { soon.idle = sync.NewCond(&soon.Mutex) }
 // already running takes the change in its next round, as SyncCatalog does.
 func SyncCatalogSoon() {
 	soon.Lock()
+	if soon.holds > 0 {
+		soon.deferred = true
+		soon.Unlock()
+		return
+	}
 	soon.n++
 	soon.Unlock()
-	go func() {
-		defer func() {
-			soon.Lock()
-			if soon.n--; soon.n == 0 {
-				soon.idle.Broadcast()
-			}
-			soon.Unlock()
-		}()
-		SyncCatalog()
-	}()
+	go runCatalogSyncSoon()
 }
 
 // SyncCatalogSettled waits for every SyncCatalogSoon round started so far:
 // a command that saved something ends with the agents' files written.
 func SyncCatalogSettled() {
 	soon.Lock()
+	if soon.deferred && soon.holds == 0 {
+		soon.deferred = false
+		soon.n++
+		go runCatalogSyncSoon()
+	}
 	for soon.n > 0 {
 		soon.idle.Wait()
 	}

@@ -1105,23 +1105,59 @@ func store(f file) error {
 		f.Groups[i] = f.Groups[i].stored()
 	}
 	f.SearchesSet = f.SearchesSet || len(f.Searches) > 0
-	b, err := json.MarshalIndent(f, "", "  ")
+	raw, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
 	}
-	// a file edited by hand that doesn't parse is the user's, left as it
-	// is: read gave its last good generation, and writing that with this
-	// change over it lost the edit (sarosaka1023 on X)
-	if err := lastgood.KeepEdited(p, validProviders, 0o600); err != nil {
-		if e := (*lastgood.EditedError)(nil); errors.As(err, &e) {
-			return &unreadableError{p, errors.New(e.Why)}
-		}
-		return err
-	}
-	// what each group was before this write, for its history
+	b := append(raw, '\n')
 	histMu.Lock()
-	was, known := storedGroups()
-	if err := writeStored(p, append(b, '\n')); err != nil {
+	cur, rerr := steady.ReadFile(p)
+	var was []Group
+	known := false
+	switch {
+	case errors.Is(rerr, os.ErrNotExist):
+		known = true
+	case rerr != nil:
+		histMu.Unlock()
+		return rerr
+	case bytes.Equal(cur, b):
+		_ = lastgood.KeepKnownGood(p, cur, 0o600)
+		histMu.Unlock()
+		pruneIcons(f)
+		catalog.TouchedPath(p)
+		editedNow()
+		return nil
+	default:
+		if prevGroups, ok := matchOwnWrite(p, cur); ok && prevGroups != nil {
+			if err := lastgood.KeepKnownGood(p, cur, 0o600); err != nil {
+				histMu.Unlock()
+				return err
+			}
+			was, known = prevGroups, true
+		} else if validProviders(cur) {
+			if err := lastgood.KeepKnownGood(p, cur, 0o600); err != nil {
+				histMu.Unlock()
+				return err
+			}
+			was, known = storedGroupsBytes(cur)
+		} else if lastgood.Edited(cur) {
+			// a file edited by hand that doesn't parse is the user's, left as it
+			// is: read gave its last good generation, and writing that with this
+			// change over it lost the edit (sarosaka1023 on X)
+			histMu.Unlock()
+			_, kerr := lastgood.KeepEditedBytes(p, func([]byte) bool { return false }, 0o600)
+			if e := (*lastgood.EditedError)(nil); errors.As(kerr, &e) {
+				return &unreadableError{p, errors.New(e.Why)}
+			}
+			return kerr
+		} else {
+			if _, err := lastgood.KeepBad(p, cur); err != nil {
+				histMu.Unlock()
+				return err
+			}
+		}
+	}
+	if err := writeStoredGroups(p, b, f.Groups, cur != nil); err != nil {
 		histMu.Unlock()
 		return err
 	}
@@ -1131,7 +1167,7 @@ func store(f file) error {
 	histMu.Unlock()
 	pruneIcons(f)
 	// what agents were handed of the catalog may be out of date now
-	catalog.Touched()
+	catalog.TouchedPath(p)
 	// and a request waiting to ask a provider again asks it as saved now
 	editedNow()
 	return nil
@@ -2866,8 +2902,9 @@ func (p Provider) Native(model string) Protocol {
 		}
 	}
 	apis := p.APIs(model)
-	var out []Protocol
-	for _, pr := range p.Speaks() {
+	var buf [4]Protocol
+	out := buf[:0]
+	for pr := range p.speaking {
 		if slices.Contains(Protocols, pr) && (apis == nil || slices.Contains(apis, pr)) {
 			out = append(out, pr)
 		}
@@ -2983,11 +3020,11 @@ func openCodeAt(h string) bool {
 // Responses first. What only the runtime does (no list of models) is the
 // preset's; what only Mantle does is IsBedrockMantle's.
 func (p Provider) IsBedrock() bool {
-	if p.Preset == "bedrock" || p.IsBedrockMantle() {
+	if p.Preset == "bedrock" || p.Preset == "bedrock-mantle" {
 		return true
 	}
 	h := p.Host()
-	return strings.HasPrefix(h, "bedrock-runtime.") && strings.HasSuffix(h, ".amazonaws.com")
+	return mantleHost(h) || strings.HasPrefix(h, "bedrock-runtime.") && strings.HasSuffix(h, ".amazonaws.com")
 }
 
 // IsBedrockMantle reports whether the provider is Amazon Bedrock's Mantle

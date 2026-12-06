@@ -1666,6 +1666,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		withLinked(&s, linked)
 		writeAndKeepState(rw, s)
+		noteFreshAnswer(r)
 	})
 	// reapply sets again what magpie set on an agent something else
 	// rewrote; keep takes the agent as it is now
@@ -4043,8 +4044,11 @@ func held(h http.Handler) http.Handler {
 			// files, icons and logos each dropped every provider's, agent's
 			// and catalog's lists, ~90 a page open, and the next read
 			// built them all again (#2278)
-			defer provider.Changed()
 			if api {
+				// Coalesce SyncCatalogSoon calls until the HTTP write handler
+				// finishes sending its response, avoiding CPU/file contention
+				// during providersState / groupsState / state builds.
+				defer agent.HoldCatalogSync()()
 				// and one from magpie's own window (noFramedAPI), not a
 				// plugin's page, is the user's own change, which a list
 				// named for the Codex app reaches the running app for at
@@ -4052,9 +4056,29 @@ func held(h http.Handler) http.Handler {
 				// waited for a restart)
 				provider.UserAsked()
 			}
+			beforeFGen := filememo.Gen()
+			var answeredFresh bool
+			r = withFreshAnswer(r, &answeredFresh)
+			defer func() {
+				if !answeredFresh || filememo.Gen() == beforeFGen {
+					provider.Changed()
+				}
+			}()
 		}
 		h.ServeHTTP(rw, r)
 	})
+}
+
+type freshAnswerKey struct{}
+
+func withFreshAnswer(r *http.Request, flag *bool) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), freshAnswerKey{}, flag))
+}
+
+func noteFreshAnswer(r *http.Request) {
+	if flag, ok := r.Context().Value(freshAnswerKey{}).(*bool); ok && flag != nil {
+		*flag = true
+	}
 }
 
 // readsUsageHistory reports whether path reads the session files or the

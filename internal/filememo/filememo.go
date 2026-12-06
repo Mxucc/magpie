@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,9 +49,11 @@ var (
 	mu   sync.Mutex
 	seen = map[memoKey]entry{}
 	// holds is how many requests hold what was read (Hold); gen is moved
-	// on by every write magpie makes (Forget)
-	holds int
-	gen   uint64
+	// on by every write magpie makes (Forget / ForgetPath); memoGen is moved
+	// on by an unscoped Forget that drops every held stat at once
+	holds   int
+	gen     uint64
+	memoGen uint64
 	// gone is the files found not there last time looked at, not waited
 	// on again (steady.Stat): one there before and not now may be being
 	// replaced (Windows), and is
@@ -126,8 +129,49 @@ func Hold() (release func()) {
 func Forget() {
 	mu.Lock()
 	gen++
+	memoGen++
 	gens.Store(gen)
 	endWaits()
+	mu.Unlock()
+}
+
+// ForgetPath moves Gen on and wakes Written like Forget, while dropping
+// only the held stat checks in the written paths' folders (and any entry
+// sharing a file's base name, such as a symlink elsewhere), so writing
+// providers.json or settings.json does not force re-statting hundreds of
+// unrelated model cache files during the same held window.
+func ForgetPath(paths ...string) {
+	if len(paths) == 0 {
+		Forget()
+		return
+	}
+	mu.Lock()
+	gen++
+	gens.Store(gen)
+	endWaits()
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		c := filepath.Clean(p)
+		dir, base := filepath.Dir(c), filepath.Base(c)
+		for k, e := range seen {
+			if e.checked.IsZero() {
+				continue
+			}
+			kc := filepath.Clean(k.path)
+			if kc == c || filepath.Dir(kc) == dir || filepath.Base(kc) == base {
+				e.checked = time.Time{}
+				seen[k] = e
+			}
+		}
+		for mp := range missing {
+			mc := filepath.Clean(mp)
+			if mc == c || filepath.Dir(mc) == dir || filepath.Base(mc) == base {
+				delete(missing, mp)
+			}
+		}
+	}
 	mu.Unlock()
 }
 
@@ -221,11 +265,11 @@ func read[T any](kind, path string, parse func([]byte) (T, error), held bool) (T
 		e.touched = true
 		seen[key] = e
 	}
-	if ok && held && holds > 0 && e.raw == nil && e.gen == gen && time.Since(e.checked) < heldFor {
+	if ok && held && holds > 0 && e.raw == nil && e.gen == memoGen && time.Since(e.checked) < heldFor {
 		mu.Unlock()
 		return e.v.(T), nil
 	}
-	if m, ok := missing[path]; ok && held && holds > 0 && m.gen == gen && time.Since(m.checked) < heldFor {
+	if m, ok := missing[path]; ok && held && holds > 0 && m.gen == memoGen && time.Since(m.checked) < heldFor {
 		mu.Unlock()
 		return zero, m.err
 	}
@@ -236,7 +280,7 @@ func read[T any](kind, path string, parse func([]byte) (T, error), held bool) (T
 		if errors.Is(err, fs.ErrNotExist) {
 			mu.Lock()
 			if holds > 0 && g == gen {
-				missing[path] = missingFile{err, time.Now(), g}
+				missing[path] = missingFile{err, time.Now(), memoGen}
 			}
 			mu.Unlock()
 		}
@@ -245,7 +289,7 @@ func read[T any](kind, path string, parse func([]byte) (T, error), held bool) (T
 	if ok && e.mod.Equal(fi.ModTime()) && e.size == fi.Size() && e.raw == nil {
 		mu.Lock()
 		if holds > 0 && g == gen {
-			e.checked, e.gen = time.Now(), g
+			e.checked, e.gen = time.Now(), memoGen
 			seen[key] = e
 		}
 		mu.Unlock()
@@ -317,7 +361,7 @@ func parsed[T any](key memoKey, fi os.FileInfo, b []byte, parse func([]byte) (T,
 	if time.Since(e.mod) <= settled {
 		e.raw = b
 	} else if holds > 0 && g == gen {
-		e.checked, e.gen = time.Now(), g
+		e.checked, e.gen = time.Now(), memoGen
 	}
 	seen[key] = e
 	mu.Unlock()

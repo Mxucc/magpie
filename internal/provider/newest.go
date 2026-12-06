@@ -83,5 +83,16 @@ func PickOrder(agent string, es []Entry) []Entry {
 	if len(ModelOrder(agent)) > 0 {
 		return es
 	}
-	return NewestFirst(es)
+	return slices.Clone(PickOrderShared(agent, es))
+}
+
+// PickOrderShared is PickOrder without copying the slice for callers that
+// only read it (such as buildVia).
+func PickOrderShared(agent string, es []Entry) []Entry {
+	if len(ModelOrder(agent)) > 0 {
+		return es
+	}
+	return heldFrom("newest-first", es, func(in []Entry) []Entry {
+		return slices.Clip(NewestFirst(in))
+	})
 }
