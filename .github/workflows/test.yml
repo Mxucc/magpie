@@ -18,6 +18,7 @@ permissions:
 
 jobs:
   test:
+    if: github.repository == 'yetone/magpie' || github.event_name != 'push'
     name: test (${{ matrix.os }}${{ matrix.part && format(', {0}', matrix.part) || '' }})
     # actions: write is for deleting the part's older Go cache on main
     permissions:
