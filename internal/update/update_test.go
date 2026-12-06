@@ -39,7 +39,7 @@ func TestNewer(t *testing.T) {
 }
 
 func TestReleased(t *testing.T) {
-	for v, want := range map[string]bool{"0.1.0": true, "v1.2.3": true, "dev": false, "0bcb2cc-dirty": false, "v0.1.0-3-g0bcb2cc": false} {
+	for v, want := range map[string]bool{"0.1.0": true, "v1.2.3": true, "dev": false, "0bcb2cc-dirty": false, "v0.1.0-3-g0bcb2cc": false, "0.1.5828-rops.2": false, "v0.1.5828-rops.2": false} {
 		if Released(v) != want {
 			t.Errorf("Released(%q) != %v", v, want)
 		}

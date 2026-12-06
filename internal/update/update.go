@@ -222,7 +222,7 @@ func latestFrom(ctx context.Context, feed, lang string) (*Release, error) {
 // only releases update themselves.
 func Released(v string) bool {
 	s := parse(v)
-	return s != nil && !describe.MatchString(s.pre) && !strings.Contains(s.pre, "dirty")
+	return s != nil && !describe.MatchString(s.pre) && !strings.Contains(s.pre, "dirty") && !strings.HasPrefix(s.pre, "rops")
 }
 
 // describe matches what git describe adds after a tag: commits since, hash.
