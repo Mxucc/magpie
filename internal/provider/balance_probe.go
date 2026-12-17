@@ -225,6 +225,29 @@ var presetHosts = sync.OnceValue(func() map[string]bool {
 	return out
 })
 
+// vendorPresetHosts are the hostnames, lowered, that first-party vendor
+// presets name (excluding KindLocal such as 127.0.0.1 / localhost).
+var vendorPresetHosts = sync.OnceValue(func() map[string]bool {
+	out := map[string]bool{}
+	for _, d := range presets {
+		if d.Kind != KindVendor {
+			continue
+		}
+		bases := []string{d.Chat, d.Responses, d.Anthropic}
+		for _, r := range d.Regions {
+			bases = append(bases, r.Chat, r.Responses, r.Anthropic)
+		}
+		for _, b := range bases {
+			if b != "" {
+				if h := strings.ToLower(hostnameOf(b)); h != "" {
+					out[h] = true
+				}
+			}
+		}
+	}
+	return out
+})
+
 func hostnameOf(raw string) string { return hostParts(raw).name }
 
 // hostParts are raw's host (port kept, lowered: hostOf) and hostname,

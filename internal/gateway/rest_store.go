@@ -222,7 +222,7 @@ func restKeysStored() (known, alone func(string) bool, err error) {
 		}
 		v, asked := each[i]
 		if !asked {
-			v = ps[i].ModelsRestAlone()
+			v = ps[i].ModelsRestAlone() || ps[i].IsRelayPool()
 			each[i] = v
 		}
 		return v

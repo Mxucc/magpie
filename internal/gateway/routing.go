@@ -308,7 +308,40 @@ const (
 	// the next starts a new run
 	slowRests  = 2
 	slowForget = 30 * time.Minute
+	// Relay pool providers keep short per-model cooldowns so transient upstream
+	// pool/node failures do not stall a relay supplier for hours or days.
+	relayBaseRest  = 15 * time.Second
+	relayQuotaRest = 30 * time.Second
+	relayMaxRest   = 60 * time.Second
 )
+
+func relayRestCap(p provider.Provider) time.Duration {
+	if p.RestCap > 0 {
+		return p.RestCapOr(relayMaxRest)
+	}
+	return relayMaxRest
+}
+
+func relayBackoff(id string, base, capDur time.Duration, why string, now time.Time) (time.Duration, string, int) {
+	n := 1
+	restingUntil.Lock()
+	if prev, ok := restingUntil.note[id]; ok && prev.Why == why {
+		until := restingUntil.m[id]
+		switch {
+		case now.Before(until):
+			n = max(prev.Failures, 1)
+		case now.Sub(until) < rateForget:
+			n = max(prev.Failures, 1) + 1
+		}
+	}
+	restingUntil.Unlock()
+	d := min(base<<min(n-1, 4), capDur)
+	by := "cooldown"
+	if n > 1 {
+		by = "backoff"
+	}
+	return d, by, n
+}
 
 // creditLadder is how long a key its vendor says is out of money sits
 // out, by how many times in a row it was refused so (creditBackoff): a
@@ -1390,6 +1423,9 @@ func (s *Server) UnrestAll(key string) int {
 // whole, or only its model where that is how it rests (a Remote magpie's
 // model, remoteModelRest).
 func verifyHeld(c candidate) (string, bool) {
+	if c.p.IsRelayPool() {
+		return "", false
+	}
 	r, ok := restOf(c.restKey())
 	if !ok && c.restID() != c.restKey() {
 		r, ok = restOf(c.restID())
@@ -1413,6 +1449,9 @@ func verifyHeld(c candidate) (string, bool) {
 // against the account. Its rest ending, or lifted on the Routing page,
 // it is asked again.
 func restrictedHeld(c candidate) (int, string, bool) {
+	if c.p.IsRelayPool() {
+		return 0, "", false
+	}
 	r, ok := restOf(c.restKey())
 	if !ok && c.restID() != c.restKey() {
 		r, ok = restOf(c.restID())
@@ -1992,8 +2031,23 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			}
 		}
 	}
+	relayPool := c.p.IsRelayPool()
+	relayModelScoped := relayPool && c.model != ""
 	switch why {
 	case failCredit:
+		if relayPool {
+			if own := c.p.OwnQuotaRest(now); own > 0 {
+				d, r.By, guessed = own, "quota", false
+				break
+			}
+			id := c.restKey()
+			if relayModelScoped {
+				id = c.restID()
+			}
+			d, r.By, r.Failures = relayBackoff(id, relayQuotaRest, relayRestCap(c.p), failCredit, now)
+			guessed = false
+			break
+		}
 		d, r.By, guessed = creditRest, "credit", true
 		if a := c.p.Account; a != nil && a.UsageAgent() == "codex" {
 			// a ChatGPT account out of the credits its plan gives: they
@@ -2028,6 +2082,24 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			d, r.By, r.Failures, guessed = creditBackoff(id, header, body, now)
 		}
 	case failQuota:
+		if relayPool {
+			own := c.p.OwnQuotaRest(now)
+			if own > 0 {
+				d, r.By, guessed = own, "quota", false
+				break
+			}
+			id := c.restKey()
+			if relayModelScoped {
+				id = c.restID()
+			}
+			capDur := relayRestCap(c.p)
+			d, r.By, r.Failures = relayBackoff(id, relayQuotaRest, capDur, failQuota, now)
+			if said := max(retryAfter(header, now), resetsNoted(header, now), resetsAt(body, now)); said > 0 {
+				d = min(max(said, relayBaseRest), capDur)
+			}
+			guessed = false
+			break
+		}
 		if c.onCredits() {
 			// a Codex account that holds credits refused as out of its
 			// allowance: at the moment a window is used up ChatGPT may
@@ -2088,13 +2160,18 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			// key's own limit apart): the sink keeps the same scope, or
 			// one model's 429 would send the remote's other models, never
 			// limited, behind the others too
-			if remoteModelRest(c, failRate, header) || modelLimitedBy(c, failRate, header, body) || freeRateAlone(c, failRate) {
+			if relayModelScoped || remoteModelRest(c, failRate, header) || modelLimitedBy(c, failRate, header, body) || freeRateAlone(c, failRate) {
 				sink(c.restID(), now)
 			} else {
 				sink(c.restKey(), now)
 			}
 		}
 	case failRestricted:
+		if relayPool {
+			d, r.By = relayRestCap(c.p), "cooldown"
+			r.said = provider.APIError(body, http.StatusText(status))
+			break
+		}
 		// out until the vendor lifts it: an appeal, not a wait (#1849).
 		// Its words, for restrictedHeld to give again while it rests
 		d, r.By = restrictedRest, "restricted"
@@ -2105,9 +2182,17 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		}
 		r.said = provider.APIError(body, http.StatusText(status))
 	case failSuspended:
+		if relayPool {
+			d, r.By = relayRestCap(c.p), "cooldown"
+			break
+		}
 		// until it answers again: asked in the background (probeable)
 		d, r.By = suspendedRest, "suspended"
 	case failVerify:
+		if relayPool {
+			d, r.By = relayRestCap(c.p), "cooldown"
+			break
+		}
 		d, r.By = verifyRest, "verify"
 		// the error as the agent was given it, and the link in it
 		r.said, r.hold = provider.APIError(body, ""), now.Add(verifyHold)
@@ -2136,6 +2221,13 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			// it, as long as the vendor's Retry-After asks up to a minute,
 			// and no failure is counted, so the next overload rests it as
 			// briefly and its own failures climb as they did
+			if relayPool {
+				d, r.By = relayBaseRest, "cooldown"
+				if w := retryAfter(header, now); w > 0 {
+					d, r.By = min(w, relayRestCap(c.p)), "retry-after"
+				}
+				break
+			}
 			d, r.By = overloadRest, "cooldown"
 			if w := retryAfter(header, now); w > 0 {
 				d, r.By = min(w, overloadRestMost), "retry-after"
@@ -2143,7 +2235,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			break
 		}
 		counted := c.restKey()
-		if unserved {
+		if unserved || relayModelScoped {
 			counted = c.restID()
 		}
 		// failing again while it still rests for a failure of this kind —
@@ -2155,7 +2247,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// over by patience) counted each account a dozen times and rested
 		// them all the 10-minute cap at once (ly on Discord: seven Codex
 		// accounts on gpt-6-astra, all resting minutes)
-		again := backingOff(counted, now) || !unserved && c.model != "" && backingOff(c.restID(), now)
+		again := backingOff(counted, now) || !unserved && !relayModelScoped && c.model != "" && backingOff(c.restID(), now)
 		routed.Lock()
 		if !again {
 			routed.failures[counted]++
@@ -2168,7 +2260,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// account's, a sibling answered since it last did, so the failure
 		// is the model's: it climbs its own ladder and rests alone. A
 		// candidate naming no model has no sibling to tell apart
-		if !unserved && c.model != "" {
+		if !unserved && !relayModelScoped && c.model != "" {
 			if !again {
 				routed.failures[c.restID()]++
 			}
@@ -2177,7 +2269,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			}
 		}
 		routed.Unlock()
-		d, r.By, r.Failures = min(fallbackCooldown<<min(n-1, 10), c.p.RestCapOr(longestRetry)), "backoff", n
+		if relayPool {
+			d, r.By, r.Failures = min(relayBaseRest<<min(n-1, 4), relayRestCap(c.p)), "backoff", n
+		} else {
+			d, r.By, r.Failures = min(fallbackCooldown<<min(n-1, 10), c.p.RestCapOr(longestRetry)), "backoff", n
+		}
 		// a subscription that failed with a window full is out of it,
 		// whatever it said; a key isn't: a relay out of accounts for
 		// everyone (sub2api's 503) says nothing of the key's own windows.
@@ -2218,7 +2314,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 				r.By, r.Until, r.Failures, r.Key = "once", now, n, c.restKey()
 				return r
 			}
-			d = min(fallbackCooldown<<min(n-2, 10), c.p.RestCapOr(longestRetry))
+			if relayPool {
+				d = min(relayBaseRest<<min(n-2, 4), relayRestCap(c.p))
+			} else {
+				d = min(fallbackCooldown<<min(n-2, 10), c.p.RestCapOr(longestRetry))
+			}
 		}
 	}
 	// an account is kept by the agent its usage is asked of: a plugin's
@@ -2300,6 +2400,9 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	if remoteModelRest(c, why, header) {
 		id, r.there = c.restID(), true
 	}
+	if relayModelScoped {
+		id = c.restID()
+	}
 	r.Key = id
 	if id == c.restID() {
 		r.Model = c.model
@@ -2362,7 +2465,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		s.probeLater(c.p, r, now)
 	}
 	// shown on its row till the limit is over, past its rest
-	noteLimit(r, header, body, now)
+	if relayPool {
+		noteRelayLimit(r, now)
+	} else {
+		noteLimit(r, header, body, now)
+	}
 	if unread && id == c.restKey() && id != c.restID() {
 		narrowing.Add(1)
 		go narrowWhenRead(c, r, awaitAllowance, allowances)
@@ -2622,6 +2729,9 @@ func restSlow(c candidate, now time.Time) (Rest, bool) {
 		return Rest{}, false
 	}
 	d, by := min(fallbackCooldown<<min(run.n-slowRests, 10), c.p.RestCapOr(longestRetry)), "cooldown"
+	if c.p.IsRelayPool() {
+		d = min(relayBaseRest<<min(run.n-slowRests, 4), relayRestCap(c.p))
+	}
 	if run.n > slowRests {
 		by = "backoff"
 	}
@@ -2681,8 +2791,9 @@ func vendorSaidWhen(header http.Header, body []byte) bool {
 // again while still resting — tried anyway, the last one left — keeps the
 // count where it is, so one request's own retries don't stretch it.
 func (s *Server) rateRest(c candidate, header http.Header, body []byte, sharedPool bool, now time.Time) (time.Duration, string, int) {
+	relayPool := c.p.IsRelayPool()
 	id := c.restKey()
-	if c.isOpenRouterFree() && sharedPool || remoteModelRest(c, failRate, header) || modelLimitedBy(c, failRate, header, body) || freeRateAlone(c, failRate) {
+	if (relayPool && c.model != "") || (c.isOpenRouterFree() && sharedPool) || remoteModelRest(c, failRate, header) || modelLimitedBy(c, failRate, header, body) || freeRateAlone(c, failRate) {
 		id = c.restID()
 	}
 	n := 1
@@ -2697,6 +2808,27 @@ func (s *Server) rateRest(c candidate, header http.Header, body []byte, sharedPo
 		}
 	}
 	restingUntil.Unlock()
+	if relayPool {
+		capDur := relayRestCap(c.p)
+		d, by := min(relayBaseRest<<min(n-1, 4), capDur), "cooldown"
+		if n > 1 {
+			by = "backoff"
+		}
+		said, saidBy := retryAfter(header, now), "retry-after"
+		if w := resetsNoted(header, now); w > said {
+			said, saidBy = w, "resets"
+		}
+		if w := resetsAt(body, now); w > said {
+			said, saidBy = w, "resets"
+		}
+		if said > 0 {
+			said = min(said, capDur)
+			if said >= d {
+				d, by = said, saidBy
+			}
+		}
+		return d, by, n
+	}
 	d, by := min(fallbackCooldown<<min(n-1, 10), c.p.RestCapOr(longestRateRest)), "cooldown"
 	if n > 1 {
 		by = "backoff"

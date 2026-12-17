@@ -26,7 +26,7 @@ func TestRestCarriesTheVendorsWords(t *testing.T) {
 	if !strings.Contains(r.Error, "not available for your plan") {
 		t.Fatalf("the rest says %q, not the vendor's words", r.Error)
 	}
-	kept, ok := restOf(p.ID)
+	kept, ok := restOf(c.restID())
 	if !ok || kept.Error != r.Error {
 		t.Fatalf("the kept rest says %q (resting %v), want %q", kept.Error, ok, r.Error)
 	}

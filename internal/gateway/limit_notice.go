@@ -98,6 +98,18 @@ func noteLimit(r Rest, header http.Header, body []byte, now time.Time) {
 	saveNotices()
 }
 
+// noteRelayLimit keeps a short in-memory notice capped at r.Until without
+// persisting multi-day notices to limit-notices.json.
+func noteRelayLimit(r Rest, now time.Time) {
+	if r.Key == "" || r.Why != failRate && r.Why != failQuota && r.Why != failCredit {
+		return
+	}
+	n := LimitNotice{Key: r.Key, Why: r.Why, Status: r.Status, Error: r.Error, Rate: r.Rate, Model: r.Model, At: now, Until: r.Until}
+	limitNotices.Lock()
+	limitNotices.m[r.Key] = n
+	limitNotices.Unlock()
+}
+
 // dropNotice lets key's notice go, and says whether there was one.
 func dropNotice(key string) bool {
 	limitNotices.Lock()
@@ -240,7 +252,10 @@ func loadNoticesLocked(path string) {
 	oldRule := map[string]bool{}
 	var alone func(string) bool
 	for k, n := range saved {
-		if n.Why != failQuota || strings.Contains(k, "/") {
+		if strings.Contains(k, "/") {
+			continue
+		}
+		if n.Why != failQuota && n.Why != failRate && n.Why != failCredit {
 			continue
 		}
 		if alone == nil {
@@ -248,7 +263,9 @@ func loadNoticesLocked(path string) {
 				break // unread: each kept as it was
 			}
 		}
-		oldRule[k] = alone(k)
+		if n.Why == failQuota || n.Why == failCredit || !n.Until.IsZero() {
+			oldRule[k] = alone(k)
+		}
 	}
 	limitNotices.Lock()
 	defer limitNotices.Unlock()

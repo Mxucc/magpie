@@ -1623,7 +1623,14 @@ func briefLeftOf(left []candidate) []candidate {
 		if !ok && c.restID() != c.restKey() {
 			r, ok = restOf(c.restID())
 		}
-		if !ok || r.Why != failRate && r.Why != failOther && r.Why != failSlow || r.there || vendorTimed(c, r) {
+		if !ok || vendorTimed(c, r) {
+			continue
+		}
+		if c.p.IsRelayPool() {
+			if r.Why != failRate && r.Why != failOther && r.Why != failSlow && r.Why != failQuota && r.Why != failCredit {
+				continue
+			}
+		} else if r.Why != failRate && r.Why != failOther && r.Why != failSlow || r.there {
 			continue
 		}
 		hs = append(hs, held{c, r.Until})
@@ -1672,6 +1679,9 @@ func quotaHeld(cs []candidate) (Rest, time.Time, bool) {
 	var back time.Time
 	now := time.Now()
 	for i, c := range cs {
+		if c.p.IsRelayPool() {
+			return Rest{}, time.Time{}, false
+		}
 		r, ok := restingOf(c)
 		if !ok || c.p.Account != nil || r.there || r.Why != failQuota && r.Why != failCredit || !quotaStatus(r.Status) || r.said == "" {
 			return Rest{}, time.Time{}, false
@@ -1705,6 +1715,9 @@ func timedHeld(cs []candidate) (Rest, time.Time, bool) {
 	var back time.Time
 	now := time.Now()
 	for i, c := range cs {
+		if c.p.IsRelayPool() {
+			return Rest{}, time.Time{}, false
+		}
 		r, ok := restingOf(c)
 		if !ok || !vendorTimed(c, r) {
 			return Rest{}, time.Time{}, false
@@ -1727,6 +1740,9 @@ func timedHeld(cs []candidate) (Rest, time.Time, bool) {
 // named: its Retry-After or rate-limit reset headers, or the reset its
 // refusal gave (rateRest, Rest.By "retry-after" or "resets").
 func vendorTimed(c candidate, r Rest) bool {
+	if c.p.IsRelayPool() {
+		return false
+	}
 	if r.there || r.Status != http.StatusTooManyRequests || r.By != "retry-after" && r.By != "resets" {
 		return false
 	}
@@ -1843,7 +1859,25 @@ var restingUntil = struct {
 // requests that asked it as the one back soonest (#1799). A group that is
 // down whole is asked one member a request, as before, and each other
 // member once in handOnEvery, not once a request.
-var handOnEvery = 30 * time.Second
+var (
+	handOnEvery      = 30 * time.Second
+	relayHandOnEvery = 3 * time.Second
+)
+
+func askedRestingKey(c candidate) string {
+	if _, ok := restOf(c.restKey()); ok {
+		return c.restKey()
+	}
+	if c.restID() != c.restKey() {
+		if _, ok := restOf(c.restID()); ok {
+			return c.restID()
+		}
+	}
+	if c.p.IsRelayPool() && c.model != "" {
+		return c.restID()
+	}
+	return c.restKey()
+}
 
 // noteAskedResting notes that c is asked now while it rests.
 func noteAskedResting(c candidate) {
@@ -1851,6 +1885,7 @@ func noteAskedResting(c candidate) {
 		return
 	}
 	now := time.Now()
+	key := askedRestingKey(c)
 	restingUntil.Lock()
 	defer restingUntil.Unlock()
 	if restingUntil.askedResting == nil {
@@ -1861,16 +1896,24 @@ func noteAskedResting(c candidate) {
 			delete(restingUntil.askedResting, k)
 		}
 	}
-	restingUntil.askedResting[c.restKey()] = now
+	restingUntil.askedResting[key] = now
 }
 
 // askedLately tells whether c was asked while it rested in the last
-// handOnEvery.
+// handOnEvery (or relayHandOnEvery for relay pools).
 func askedLately(c candidate) bool {
+	window := handOnEvery
+	if c.p.IsRelayPool() {
+		window = relayHandOnEvery
+	}
+	key := askedRestingKey(c)
 	restingUntil.Lock()
 	defer restingUntil.Unlock()
-	at, ok := restingUntil.askedResting[c.restKey()]
-	return ok && time.Since(at) < handOnEvery
+	at, ok := restingUntil.askedResting[key]
+	if !ok && key != c.restKey() {
+		at, ok = restingUntil.askedResting[c.restKey()]
+	}
+	return ok && time.Since(at) < window
 }
 
 // takeSlowAsk holds, for the request about to ask c, c's one ask while
@@ -1923,7 +1966,7 @@ func letSlowAsk(id string) {
 // member's own: its rest says only it was asked too often.
 func nextBrief(left []candidate, brief bool) (c candidate, rest []candidate, ok bool) {
 	for i, m := range left {
-		if r, _ := restingOf(m); (brief || r.Why == failRate) && !askedLately(m) {
+		if r, _ := restingOf(m); (brief || r.Why == failRate || m.p.IsRelayPool()) && !askedLately(m) {
 			noteAskedResting(m)
 			return m, slices.Delete(slices.Clone(left), i, i+1), true
 		}
